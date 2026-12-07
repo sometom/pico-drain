@@ -29,6 +29,7 @@ apk add --no-cache \
     git \
     python3 \
     libusb-dev \
+    linux-headers \
     pkgconf \
     gcc-arm-none-eabi \
     g++-arm-none-eabi \
@@ -63,7 +64,7 @@ Output UF2 firmware: `build/drainage_logger.uf2`.
 FROM alpine:3.21
 
 RUN apk add --no-cache \
-    build-base cmake ninja git python3 libusb-dev pkgconf \
+    build-base cmake ninja git python3 libusb-dev linux-headers pkgconf \
     gcc-arm-none-eabi g++-arm-none-eabi binutils-arm-none-eabi newlib-arm-none-eabi
 
 ENV PICO_SDK_PATH=/opt/pico-sdk
