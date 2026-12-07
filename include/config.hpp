@@ -1,0 +1,52 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace logger {
+
+// 16-Channel Measurement & Timing
+inline constexpr size_t   NUM_CHANNELS        = 16;
+inline constexpr uint32_t DIFF_SECONDS        = 360; // 6-minute reporting interval
+inline constexpr uint32_t DEBOUNCE_MS         = 50;  // 50 ms per-channel debounce window
+inline constexpr uint32_t PIO_SAMPLE_HZ       = 1000; // 1 kHz hardware pin sampling (1 ms/sample)
+inline constexpr uint8_t  GLITCH_FILTER_MS    = 3;    // Require 3 consecutive ms LOW to reject EMI spikes
+inline constexpr size_t   DMA_BUF_SAMPLES     = 256;  // 256 ms per ping-pong SRAM buffer
+
+// Leaves GP0/GP1 (UART0), GP4/GP5 (I2C0 DS3231), GP23/24/25/29 (CYW43) free
+inline constexpr std::array<uint8_t, NUM_CHANNELS> CHANNEL_GPIOS = {
+    2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+};
+
+// Dual-Core RAM Queue & Watchdog
+inline constexpr size_t   SNAPSHOT_QUEUE_CAPACITY = 16;
+inline constexpr uint32_t WATCHDOG_TIMEOUT_MS     = 8000;
+inline constexpr uint32_t CORE1_HEARTBEAT_MAX_MS  = 4000;
+
+// Persistent Flash SoA Storage (Two separate arrays: uint64_t timestamps + uint16_t[16] counters)
+// 500 KB reserved at top of 4 MB flash: 25 chunks x 512 records = 12,800 records (~53 days @ 360s)
+inline constexpr uint32_t FLASH_CHUNK_COUNT          = 25;
+inline constexpr uint32_t RECORDS_PER_CHUNK          = 512; // 4096 / 8 bytes
+inline constexpr uint32_t STORAGE_CAPACITY           = FLASH_CHUNK_COUNT * RECORDS_PER_CHUNK;
+inline constexpr uint32_t TS_STORAGE_SECTORS         = FLASH_CHUNK_COUNT;     // 25 sectors
+inline constexpr uint32_t CNT_STORAGE_SECTORS        = FLASH_CHUNK_COUNT * 4; // 100 sectors
+inline constexpr uint32_t TOTAL_STORAGE_SECTORS      = TS_STORAGE_SECTORS + CNT_STORAGE_SECTORS;
+inline constexpr uint32_t TOTAL_STORAGE_BYTES        = TOTAL_STORAGE_SECTORS * 4096U;
+
+// RTC Configuration
+// 1 = Coin-cell DS3231 on I2C0 (GP4 SDA / GP5 SCL) with RP2350 Always-On Timer fallback
+#define USE_EXTERNAL_DS3231_RTC 1
+inline constexpr uint8_t  DS3231_I2C_SDA_PIN         = 4;
+inline constexpr uint8_t  DS3231_I2C_SCL_PIN         = 5;
+inline constexpr uint8_t  DS3231_I2C_ADDR            = 0x68;
+
+inline constexpr uint64_t MIN_VALID_EPOCH_SEC        = 1704067200ULL; // 2024-01-01T00:00:00Z
+inline constexpr int64_t  RTC_FAULT_THRESHOLD_SEC    = 120;           // Max allowable drift
+
+// Wi-Fi Backoff
+inline constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS    = 15000;
+inline constexpr uint32_t WIFI_RETRY_BASE_MS         = 5000;
+inline constexpr uint32_t WIFI_RETRY_MAX_MS          = 60000;
+
+} // namespace logger

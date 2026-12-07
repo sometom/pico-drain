@@ -1,0 +1,25 @@
+.program pulse_sampler
+
+; Sample all 32 GPIOs every 32 PIO clock cycles.
+; Combined with clkdiv = clk_sys / (32 * 1000), yields an exact 1 kHz (1 ms) sample rate.
+.wrap_target
+    in pins, 32 [31]
+.wrap
+
+% c-sdk {
+#include "hardware/clocks.h"
+#include "hardware/pio.h"
+
+static inline void pulse_sampler_program_init(PIO pio, uint sm, uint offset, float sample_hz) {
+    pio_sm_config c = pulse_sampler_program_get_default_config(offset);
+    sm_config_set_in_pins(&c, 0);
+    sm_config_set_in_shift(&c, false, true, 32);
+    sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
+
+    const float div = static_cast<float>(clock_get_hz(clk_sys)) / (32.0f * sample_hz);
+    sm_config_set_clkdiv(&c, div);
+
+    pio_sm_init(pio, sm, offset, &c);
+    pio_sm_set_enabled(pio, sm, true);
+}
+%}

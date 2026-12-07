@@ -1,0 +1,57 @@
+name: Build and Release Pico 2 W UF2
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build gcc-arm-none-eabi \
+            libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib \
+            libusb-1.0-0-dev pkg-config git build-essential python3
+
+      - name: Clone Pico SDK 2.x
+        run: |
+          git clone --depth 1 --branch 2.1.1 https://github.com/raspberrypi/pico-sdk.git $RUNNER_TEMP/pico-sdk
+          git -C $RUNNER_TEMP/pico-sdk submodule update --init --depth 1 lib/cyw43-driver lib/lwip
+
+      - name: Build picotool (required for RP2350 UF2)
+        run: |
+          git clone --depth 1 https://github.com/raspberrypi/picotool.git $RUNNER_TEMP/picotool
+          cmake -S $RUNNER_TEMP/picotool -B $RUNNER_TEMP/picotool/build -DPICO_SDK_PATH=$RUNNER_TEMP/pico-sdk
+          cmake --build $RUNNER_TEMP/picotool/build -j$(nproc)
+          sudo cmake --install $RUNNER_TEMP/picotool/build
+
+      - name: Run host tests
+        run: make test
+
+      - name: Build UF2 firmware
+        env:
+          PICO_SDK_PATH: ${{ runner.temp }}/pico-sdk
+        run: make PICO_BOARD=pico2_w
+
+      - name: Upload UF2 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: drainage_logger-pico2_w-uf2
+          path: build/drainage_logger.uf2
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/drainage_logger.uf2

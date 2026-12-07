@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 3.13)
+
+set(PICO_BOARD pico2_w CACHE STRING "Board type")
+include(pico_sdk_import.cmake)
+
+project(drainage_logger C CXX ASM)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
+
+pico_sdk_init()
+
+add_executable(drainage_logger
+    src/main.cpp
+    src/pulse_counter.cpp
+    src/rtc_manager.cpp
+    src/storage.cpp
+    src/wifi_manager.cpp
+    src/api_client.cpp
+    src/logger_service.cpp
+)
+
+pico_generate_pio_header(drainage_logger
+    ${CMAKE_CURRENT_LIST_DIR}/src/pulse_sampler.pio
+)
+
+target_include_directories(drainage_logger PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/include
+)
+
+target_compile_options(drainage_logger PRIVATE
+    -Wall -Wextra -Werror=return-type
+)
+
+target_link_libraries(drainage_logger
+    pico_stdlib
+    pico_multicore
+    pico_sync
+    pico_flash
+    pico_aon_timer
+    pico_cyw43_arch_lwip_threadsafe_background
+    hardware_pio
+    hardware_dma
+    hardware_gpio
+    hardware_i2c
+    hardware_watchdog
+    hardware_timer
+)
+
+pico_enable_stdio_usb(drainage_logger 1)
+pico_enable_stdio_uart(drainage_logger 0)
+pico_add_extra_outputs(drainage_logger)

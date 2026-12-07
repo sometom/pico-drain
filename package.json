@@ -1,0 +1,10 @@
+{
+  "name": "drainage-logger-pico2w",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "node -e \"const http=require('http');http.createServer((_,res)=>{res.writeHead(200,{'Content-Type':'text/plain'});res.end('16-Channel Pico 2 W Drainage Logger (C++ SDK). Build with: make');}).listen(3000);\"",
+    "build": "make test",
+    "lint": "make test"
+  }
+}

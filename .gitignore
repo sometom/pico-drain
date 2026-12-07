@@ -1,0 +1,10 @@
+build/
+cmake-build-*/
+*.uf2
+*.elf
+*.bin
+*.hex
+*.dis
+*.map
+*.o
+.DS_Store
