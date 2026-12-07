@@ -1,4 +1,5 @@
 BUILD_DIR  ?= build
+TEST_DIR   ?= build-test
 PICO_BOARD ?= pico2_w
 JOBS       ?= $(shell nproc 2>/dev/null || echo 4)
 CXX        ?= g++
@@ -19,7 +20,7 @@ flash: build
 	picotool load -f $(BUILD_DIR)/drainage_logger.uf2
 
 test:
-	mkdir -p $(BUILD_DIR)
+	mkdir -p $(TEST_DIR)
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -DHOST_TEST \
 		-Iinclude -Itests/pico_stubs \
 		src/pulse_counter.cpp \
@@ -27,8 +28,8 @@ test:
 		src/storage.cpp \
 		src/logger_service.cpp \
 		tests/host_test.cpp \
-		-o $(BUILD_DIR)/host_test
-	./$(BUILD_DIR)/host_test
+		-o $(TEST_DIR)/host_test
+	./$(TEST_DIR)/host_test
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) $(TEST_DIR)

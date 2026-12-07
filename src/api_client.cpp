@@ -3,6 +3,7 @@
 
 #include "hardware/watchdog.h"
 #include "lwip/dns.h"
+#include "lwip/ip_addr.h"
 #include "lwip/pbuf.h"
 #include "lwip/tcp.h"
 #include "lwip/udp.h"

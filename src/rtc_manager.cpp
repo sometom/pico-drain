@@ -17,6 +17,29 @@ namespace {
 uint8_t bcd_to_dec(uint8_t b) { return static_cast<uint8_t>(((b >> 4) * 10) + (b & 0x0F)); }
 uint8_t dec_to_bcd(uint8_t d) { return static_cast<uint8_t>(((d / 10) << 4) | (d % 10)); }
 
+// Pure C++17 UTC calendar conversion (portable across newlib-arm-none-eabi and glibc/musl)
+int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= (m <= 2);
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? static_cast<unsigned>(-3) : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+void civil_from_days(int64_t z, int& out_y, unsigned& out_m, unsigned& out_d) {
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const int64_t y = static_cast<int64_t>(yoe) + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    out_d = doy - (153 * mp + 2) / 5 + 1;
+    out_m = mp + (mp < 10 ? 3 : static_cast<unsigned>(-9));
+    out_y = static_cast<int>(y + (out_m <= 2));
+}
+
 bool ds3231_read_epoch(uint64_t& out_epoch, bool& out_osf) {
     uint8_t reg = 0x00;
     uint8_t buf[7] = {0};
@@ -32,38 +55,46 @@ bool ds3231_read_epoch(uint64_t& out_epoch, bool& out_osf) {
         out_osf = false;
     }
 
-    std::tm tm_val{};
-    tm_val.tm_sec  = bcd_to_dec(buf[0] & 0x7F);
-    tm_val.tm_min  = bcd_to_dec(buf[1] & 0x7F);
-    tm_val.tm_hour = bcd_to_dec(buf[2] & 0x3F);
-    tm_val.tm_mday = bcd_to_dec(buf[4] & 0x3F);
-    tm_val.tm_mon  = bcd_to_dec(buf[5] & 0x1F) - 1;
-    tm_val.tm_year = bcd_to_dec(buf[6]) + 100;
+    const unsigned sec  = bcd_to_dec(buf[0] & 0x7F);
+    const unsigned min  = bcd_to_dec(buf[1] & 0x7F);
+    const unsigned hour = bcd_to_dec(buf[2] & 0x3F);
+    const unsigned day  = bcd_to_dec(buf[4] & 0x3F);
+    const unsigned mon  = bcd_to_dec(buf[5] & 0x1F);
+    const int      year = static_cast<int>(bcd_to_dec(buf[6])) + 2000;
 
-    const time_t t = timegm(&tm_val);
-    if (t < 0) return false;
-    out_epoch = static_cast<uint64_t>(t);
+    if (mon < 1 || mon > 12 || day < 1 || day > 31) return false;
+    const int64_t days = days_from_civil(year, mon, day);
+    const int64_t epoch = days * 86400LL + static_cast<int64_t>(hour) * 3600LL +
+                          static_cast<int64_t>(min) * 60LL + static_cast<int64_t>(sec);
+    if (epoch < 0) return false;
+    out_epoch = static_cast<uint64_t>(epoch);
     return true;
 }
 
 bool ds3231_write_epoch(uint64_t epoch) {
-    const time_t t = static_cast<time_t>(epoch);
-    std::tm tm_val{};
-    gmtime_r(&t, &tm_val);
+    const int64_t days = static_cast<int64_t>(epoch / 86400ULL);
+    const uint32_t rem = static_cast<uint32_t>(epoch % 86400ULL);
+    const uint8_t hour = static_cast<uint8_t>(rem / 3600U);
+    const uint8_t min  = static_cast<uint8_t>((rem % 3600U) / 60U);
+    const uint8_t sec  = static_cast<uint8_t>(rem % 60U);
+
+    int year = 0;
+    unsigned mon = 0, day = 0;
+    civil_from_days(days, year, mon, day);
+    const uint8_t wday = static_cast<uint8_t>(((days + 4) % 7 + 7) % 7 + 1); // 1=Sun..7=Sat
 
     uint8_t buf[8];
     buf[0] = 0x00;
-    buf[1] = dec_to_bcd(static_cast<uint8_t>(tm_val.tm_sec));
-    buf[2] = dec_to_bcd(static_cast<uint8_t>(tm_val.tm_min));
-    buf[3] = dec_to_bcd(static_cast<uint8_t>(tm_val.tm_hour));
-    buf[4] = dec_to_bcd(static_cast<uint8_t>(tm_val.tm_wday + 1));
-    buf[5] = dec_to_bcd(static_cast<uint8_t>(tm_val.tm_mday));
-    buf[6] = dec_to_bcd(static_cast<uint8_t>(tm_val.tm_mon + 1));
-    buf[7] = dec_to_bcd(static_cast<uint8_t>(tm_val.tm_year - 100));
+    buf[1] = dec_to_bcd(sec);
+    buf[2] = dec_to_bcd(min);
+    buf[3] = dec_to_bcd(hour);
+    buf[4] = dec_to_bcd(wday);
+    buf[5] = dec_to_bcd(static_cast<uint8_t>(day));
+    buf[6] = dec_to_bcd(static_cast<uint8_t>(mon));
+    buf[7] = dec_to_bcd(static_cast<uint8_t>(year >= 2000 ? (year - 2000) : 0));
 
     if (i2c_write_timeout_us(i2c0, DS3231_I2C_ADDR, buf, 8, false, 5000) != 8) return false;
 
-    // Clear Oscillator Stop Flag (OSF bit 7 in status register 0x0F)
     uint8_t status_reg = 0x0F;
     uint8_t status_val = 0;
     if (i2c_write_timeout_us(i2c0, DS3231_I2C_ADDR, &status_reg, 1, true, 5000) == 1 &&
@@ -87,7 +118,6 @@ void RtcManager::recover_i2c_bus() const {
     gpio_put(DS3231_I2C_SCL_PIN, 1);
     sleep_us(10);
 
-    // Clock up to 9 pulses if slave held SDA low during a brownout reset
     for (int i = 0; i < 9 && !gpio_get(DS3231_I2C_SDA_PIN); ++i) {
         gpio_put(DS3231_I2C_SCL_PIN, 0);
         sleep_us(10);
@@ -128,7 +158,6 @@ uint64_t RtcManager::read_hw_epoch() const {
     if (ds3231_read_epoch(ds_epoch, osf) && !osf && ds_epoch >= MIN_VALID_EPOCH_SEC) {
         return ds_epoch;
     }
-    // Retry once after I2C bus recovery on transient failure
     if (!ds3231_read_epoch(ds_epoch, osf)) {
         recover_i2c_bus();
         if (ds3231_read_epoch(ds_epoch, osf) && !osf && ds_epoch >= MIN_VALID_EPOCH_SEC) {
