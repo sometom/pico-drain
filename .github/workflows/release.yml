@@ -2,8 +2,12 @@ name: Build and Release Pico 2 W UF2
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -27,7 +31,7 @@ jobs:
       - name: Clone Pico SDK 2.x
         run: |
           git clone --depth 1 --branch 2.1.1 https://github.com/raspberrypi/pico-sdk.git $RUNNER_TEMP/pico-sdk
-          git -C $RUNNER_TEMP/pico-sdk submodule update --init --depth 1 lib/cyw43-driver lib/lwip
+          git -C $RUNNER_TEMP/pico-sdk submodule update --init --depth 1 lib/cyw43-driver lib/lwip lib/tinyusb
 
       - name: Build picotool (required for RP2350 UF2)
         run: |

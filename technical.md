@@ -121,3 +121,7 @@
    make
    ```
 4. **Flash**: Hold **BOOTSEL**, connect the Pico 2 W over USB, and copy `build/drainage_logger.uf2` to the `RP2350` mass-storage drive (or run `make flash`).
+5. **CI & GitHub Releases (`.github/workflows/release.yml`)**:
+   - Pushes to `main`/`master` and pull requests run `make test`, build `drainage_logger.uf2`, and upload it as a workflow artifact.
+   - Pushing a `v*` tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`) automatically publishes a GitHub Release with `drainage_logger.uf2` attached.
+

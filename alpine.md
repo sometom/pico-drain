@@ -44,7 +44,7 @@ apk add --no-cache \
 
 ```sh
 git clone --depth 1 --branch 2.1.1 https://github.com/raspberrypi/pico-sdk.git /opt/pico-sdk
-git -C /opt/pico-sdk submodule update --init --depth 1 lib/cyw43-driver lib/lwip
+git -C /opt/pico-sdk submodule update --init --depth 1 lib/cyw43-driver lib/lwip lib/tinyusb
 export PICO_SDK_PATH=/opt/pico-sdk
 ```
 
