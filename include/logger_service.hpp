@@ -2,26 +2,28 @@
 
 #include "config.hpp"
 #include "rtc_manager.hpp"
+#include "runtime_config.hpp"
 #include "storage.hpp"
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace logger {
 
 class LoggerService {
 public:
-    LoggerService(RtcManager& rtc, FlashStorage& storage)
-        : rtc_(rtc), storage_(storage) {}
+    LoggerService(RtcManager& rtc, FlashStorage& storage, const RuntimeConfig& config)
+        : rtc_(rtc), storage_(storage), config_(config) {}
 
-    void upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us);
+    bool upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us);
     void store_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us);
 
-    void flush_pending_storage();
-    void flush_rtc_fault_if_pending();
+    size_t flush_pending_storage();
 
 private:
-    RtcManager&   rtc_;
-    FlashStorage& storage_;
+    RtcManager&          rtc_;
+    FlashStorage&        storage_;
+    const RuntimeConfig& config_;
 };
 
 } // namespace logger

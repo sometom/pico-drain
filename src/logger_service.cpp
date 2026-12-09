@@ -1,5 +1,6 @@
 #include "logger_service.hpp"
 #include "api.h"
+#include "log.hpp"
 
 #include "hardware/timer.h"
 #include "hardware/watchdog.h"
@@ -9,26 +10,32 @@ namespace logger {
 void LoggerService::store_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t /*capture_uptime_us*/) {
     /*
      * store_data(arr) Logic:
-     * 1. Sample the local hardware RTC (DS3231 coin-cell primary, AON fallback)
-     *    in Linux epoch seconds while comparing it against the last valid
-     *    timestamp cached in RAM plus elapsed monotonic uptime.
-     * 2. Update the RAM timestamp cache; if the RTC jumped backwards, stalled,
-     *    or drifted beyond RTC_FAULT_THRESHOLD_SEC, latch an RTC malfunction flag
-     *    so a diagnostic signal is sent to the server as soon as Wi-Fi returns.
-     * 3. Persist the timestamp (uint64_t) and the 16 channel counts (uint16_t[16])
+     * 1. Sample the hardware RTC (DS3231 coin-cell primary, RP2350 Always-On Timer
+     *    fallback) in Linux epoch seconds.
+     * 2. Persist the timestamp (uint64_t) and the 16 channel counts (uint16_t[16])
      *    into two separate Flash arrays (SoA layout, read via uncached XIP alias
      *    and rotated across 25 chunks for wear-leveling) to endure reboots and
      *    multi-day outages at minimum storage size (40 bytes per record).
      */
-    const uint64_t epoch_ts = rtc_.sample_rtc_checked();
-    storage_.append(epoch_ts, arr);
+    const uint64_t epoch_ts = rtc_.sample_epoch();
+    const bool ok = storage_.append(epoch_ts, arr);
+    if (ok) {
+        log_line("STORE", "Saved offline record epoch=%llu (pending=%lu/%lu)",
+                 static_cast<unsigned long long>(epoch_ts),
+                 static_cast<unsigned long>(storage_.pending_count()),
+                 static_cast<unsigned long>(STORAGE_CAPACITY));
+    } else {
+        log_line("STORE", "Flash storage full; dropped record epoch=%llu",
+                 static_cast<unsigned long long>(epoch_ts));
+    }
 }
 
-void LoggerService::upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us) {
+bool LoggerService::upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us) {
     uint64_t wifi_epoch = 0;
     if (!api_get_wifi_timestamp(wifi_epoch)) {
+        log_line("UPLOAD", "SNTP time unavailable; storing offline");
         store_data(arr, capture_uptime_us);
-        return;
+        return false;
     }
 
     const uint64_t now_us = time_us_64();
@@ -37,43 +44,44 @@ void LoggerService::upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, u
 
     rtc_.sync_from_network(wifi_epoch);
 
-    if (!api_upload_measurement(record_epoch, arr.data())) {
+    const MeasurementRecord rec{record_epoch, arr};
+    if (!api_upload_records(&rec, 1, config_.push_url(), config_.api_token())) {
+        log_line("UPLOAD", "HTTPS upload failed for epoch=%llu; storing offline",
+                 static_cast<unsigned long long>(record_epoch));
         store_data(arr, capture_uptime_us);
-        return;
+        return false;
     }
 
-    flush_rtc_fault_if_pending();
+    log_line("UPLOAD", "Uploaded measurement epoch=%llu",
+             static_cast<unsigned long long>(record_epoch));
+
     flush_pending_storage();
+    return true;
 }
 
-void LoggerService::flush_rtc_fault_if_pending() {
-    if (!rtc_.has_rtc_fault()) return;
-    if (api_send_rtc_fault_signal(rtc_.get_rtc_fault())) {
-        rtc_.clear_rtc_fault();
-    }
-}
-
-void LoggerService::flush_pending_storage() {
+size_t LoggerService::flush_pending_storage() {
     StoredRecord batch_recs[API_BATCH_SIZE]{};
-    uint64_t timestamps[API_BATCH_SIZE]{};
-    uint16_t counters[API_BATCH_SIZE][16]{};
+    MeasurementRecord records[API_BATCH_SIZE]{};
 
     const size_t count = storage_.peek_batch(batch_recs, API_BATCH_SIZE);
-    if (count == 0) return;
+    if (count == 0) return 0;
 
     watchdog_update();
     for (size_t i = 0; i < count; ++i) {
-        timestamps[i] = batch_recs[i].timestamp;
-        for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
-            counters[i][ch] = batch_recs[i].counters[ch];
-        }
+        records[i] = {batch_recs[i].timestamp, batch_recs[i].counters};
     }
 
-    if (api_upload_batch(timestamps, counters, count)) {
+    if (api_upload_records(records, count, config_.push_url(), config_.api_token())) {
         for (size_t i = 0; i < count; ++i) {
             storage_.mark_deleted(batch_recs[i].slot_index);
         }
+        log_line("BATCH", "Drained %zu backlog record(s) (remaining=%lu)",
+                 count, static_cast<unsigned long>(storage_.pending_count()));
+        return count;
     }
+
+    log_line("BATCH", "Batch upload failed (%zu record(s) kept in Flash)", count);
+    return 0;
 }
 
 } // namespace logger

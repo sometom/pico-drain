@@ -1,0 +1,49 @@
+#pragma once
+
+#include "config.hpp"
+#include "hardware/timer.h"
+
+#include <array>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdio>
+
+namespace logger {
+
+inline bool g_logs_enabled = true;
+
+inline void set_logs_enabled(bool enabled) { g_logs_enabled = enabled; }
+inline bool logs_enabled() { return g_logs_enabled; }
+
+inline const char* format_counters(const std::array<uint16_t, NUM_CHANNELS>& counters,
+                                   char* buf,
+                                   size_t cap) {
+    if (!buf || cap == 0) return "";
+    buf[0] = '\0';
+    size_t pos = 0;
+    for (size_t ch = 0; ch < NUM_CHANNELS && pos < cap; ++ch) {
+        const int n = std::snprintf(
+            buf + pos, cap - pos,
+            (ch + 1 < NUM_CHANNELS) ? "%u," : "%u",
+            static_cast<unsigned>(counters[ch]));
+        if (n < 0) break;
+        pos += static_cast<size_t>(n);
+    }
+    return buf;
+}
+
+// Core 0 only: never call from Core 1, ISRs, or lwIP callbacks to avoid USB CDC mutex contention.
+__attribute__((format(printf, 2, 3)))
+inline void log_line(const char* tag, const char* fmt, ...) {
+    if (!g_logs_enabled) return;
+    const unsigned long long ms = static_cast<unsigned long long>(time_us_64() / 1000ULL);
+    std::printf("[%8llu ms][%s] ", ms, tag);
+    va_list args;
+    va_start(args, fmt);
+    std::vprintf(fmt, args);
+    va_end(args);
+    std::putchar('\n');
+    std::fflush(stdout);
+}
+
+} // namespace logger

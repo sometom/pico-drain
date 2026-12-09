@@ -1,8 +1,5 @@
 #include "storage.hpp"
-
-#include "hardware/flash.h"
-#include "hardware/regs/addressmap.h"
-#include "pico/flash.h"
+#include "flash_helpers.hpp"
 
 #include <cstring>
 
@@ -16,34 +13,6 @@ inline constexpr uint64_t TS_DELETED = 0x0000000000000000ULL;
 inline constexpr uint32_t FLASH_STORAGE_OFFSET = PICO_FLASH_SIZE_BYTES - TOTAL_STORAGE_BYTES;
 inline constexpr uint32_t TS_ARRAY_OFFSET      = FLASH_STORAGE_OFFSET;
 inline constexpr uint32_t CNT_ARRAY_OFFSET     = FLASH_STORAGE_OFFSET + (TS_STORAGE_SECTORS * FLASH_SECTOR_SIZE);
-
-#ifdef HOST_TEST
-inline uintptr_t flash_read_base() { return reinterpret_cast<uintptr_t>(sim_flash_base()); }
-#elif defined(XIP_NOCACHE_NOALLOC_BASE)
-inline constexpr uintptr_t flash_read_base() { return XIP_NOCACHE_NOALLOC_BASE; }
-#else
-inline constexpr uintptr_t flash_read_base() { return XIP_BASE; }
-#endif
-
-struct FlashEraseParam {
-    uint32_t offset;
-};
-
-struct FlashProgramParam {
-    uint32_t offset;
-    const uint8_t* data;
-    size_t len;
-};
-
-void flash_erase_cb(void* param) {
-    auto* p = static_cast<FlashEraseParam*>(param);
-    flash_range_erase(p->offset, FLASH_SECTOR_SIZE);
-}
-
-void flash_program_cb(void* param) {
-    auto* p = static_cast<FlashProgramParam*>(param);
-    flash_range_program(p->offset, p->data, p->len);
-}
 
 bool is_row_erased(const uint16_t* row) {
     for (size_t i = 0; i < NUM_CHANNELS; ++i) {
@@ -64,36 +33,13 @@ const uint16_t* FlashStorage::flash_counters_row(uint32_t slot_index) const {
     return reinterpret_cast<const uint16_t*>(addr);
 }
 
-void FlashStorage::erase_sector(uint32_t flash_offset) {
-    FlashEraseParam param{flash_offset};
-    flash_safe_execute(flash_erase_cb, &param, UINT32_MAX);
-}
-
 void FlashStorage::write_timestamp_slot(uint32_t slot_index, uint64_t value) {
-    const uint32_t byte_offset = slot_index * sizeof(uint64_t);
-    const uint32_t page_offset = (byte_offset / FLASH_PAGE_SIZE) * FLASH_PAGE_SIZE;
-    const uint32_t in_page_off = byte_offset - page_offset;
-
-    uint8_t page_buf[FLASH_PAGE_SIZE];
-    std::memcpy(page_buf, reinterpret_cast<const void*>(flash_read_base() + TS_ARRAY_OFFSET + page_offset), FLASH_PAGE_SIZE);
-    std::memcpy(page_buf + in_page_off, &value, sizeof(uint64_t));
-
-    FlashProgramParam param{TS_ARRAY_OFFSET + page_offset, page_buf, FLASH_PAGE_SIZE};
-    flash_safe_execute(flash_program_cb, &param, UINT32_MAX);
+    flash_rmw_page(TS_ARRAY_OFFSET, slot_index * sizeof(uint64_t), &value, sizeof(uint64_t));
 }
 
 void FlashStorage::write_counters_slot(uint32_t slot_index, const std::array<uint16_t, NUM_CHANNELS>& counters) {
     constexpr size_t row_bytes = NUM_CHANNELS * sizeof(uint16_t);
-    const uint32_t byte_offset = slot_index * row_bytes;
-    const uint32_t page_offset = (byte_offset / FLASH_PAGE_SIZE) * FLASH_PAGE_SIZE;
-    const uint32_t in_page_off = byte_offset - page_offset;
-
-    uint8_t page_buf[FLASH_PAGE_SIZE];
-    std::memcpy(page_buf, reinterpret_cast<const void*>(flash_read_base() + CNT_ARRAY_OFFSET + page_offset), FLASH_PAGE_SIZE);
-    std::memcpy(page_buf + in_page_off, counters.data(), row_bytes);
-
-    FlashProgramParam param{CNT_ARRAY_OFFSET + page_offset, page_buf, FLASH_PAGE_SIZE};
-    flash_safe_execute(flash_program_cb, &param, UINT32_MAX);
+    flash_rmw_page(CNT_ARRAY_OFFSET, slot_index * row_bytes, counters.data(), row_bytes);
 }
 
 void FlashStorage::init() {
@@ -182,24 +128,6 @@ bool FlashStorage::append(uint64_t timestamp, const std::array<uint16_t, NUM_CHA
     return true;
 }
 
-bool FlashStorage::peek_oldest(StoredRecord& out_record) const {
-    if (valid_count_ == 0) return false;
-    const uint64_t* ts = flash_timestamps();
-
-    for (uint32_t step = 0; step < STORAGE_CAPACITY; ++step) {
-        const uint32_t idx = (head_idx_ + step) % STORAGE_CAPACITY;
-        const uint64_t v = ts[idx];
-        if (v != TS_EMPTY && v != TS_DELETED) {
-            out_record.slot_index = idx;
-            out_record.timestamp  = v;
-            const uint16_t* row = flash_counters_row(idx);
-            std::memcpy(out_record.counters.data(), row, NUM_CHANNELS * sizeof(uint16_t));
-            return true;
-        }
-    }
-    return false;
-}
-
 size_t FlashStorage::peek_batch(StoredRecord* out_records, size_t max_count) const {
     if (valid_count_ == 0 || max_count == 0 || !out_records) return 0;
     const uint64_t* ts = flash_timestamps();
@@ -267,10 +195,19 @@ void FlashStorage::reclaim_chunk_if_empty(uint32_t chunk_index) {
 
     if (!any_non_empty) return;
 
-    erase_sector(TS_ARRAY_OFFSET + (chunk_index * FLASH_SECTOR_SIZE));
+    flash_safe_erase_sector(TS_ARRAY_OFFSET + (chunk_index * FLASH_SECTOR_SIZE));
     for (uint32_t s = 0; s < 4; ++s) {
-        erase_sector(CNT_ARRAY_OFFSET + (((chunk_index * 4) + s) * FLASH_SECTOR_SIZE));
+        flash_safe_erase_sector(CNT_ARRAY_OFFSET + (((chunk_index * 4) + s) * FLASH_SECTOR_SIZE));
     }
+}
+
+void FlashStorage::clear_all() {
+    for (uint32_t s = 0; s < TOTAL_STORAGE_SECTORS; ++s) {
+        flash_safe_erase_sector(FLASH_STORAGE_OFFSET + (s * FLASH_SECTOR_SIZE));
+    }
+    head_idx_    = 0;
+    tail_idx_    = 0;
+    valid_count_ = 0;
 }
 
 } // namespace logger

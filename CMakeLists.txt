@@ -13,6 +13,8 @@ add_executable(drainage_logger
     src/main.cpp
     src/pulse_counter.cpp
     src/rtc_manager.cpp
+    src/runtime_config.cpp
+    src/serial_cli.cpp
     src/storage.cpp
     src/wifi_manager.cpp
     src/api_client.cpp
@@ -38,6 +40,8 @@ target_link_libraries(drainage_logger
     pico_flash
     pico_aon_timer
     pico_cyw43_arch_lwip_threadsafe_background
+    pico_lwip_mbedtls
+    pico_mbedtls
     hardware_pio
     hardware_dma
     hardware_gpio

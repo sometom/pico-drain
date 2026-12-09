@@ -3,6 +3,7 @@
 #include "logger_service.hpp"
 #include "pulse_counter.hpp"
 #include "rtc_manager.hpp"
+#include "runtime_config.hpp"
 #include "storage.hpp"
 
 #include "hardware/i2c.h"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <string>
 #include <vector>
 
 // ----------------------------------------------------------------------------
@@ -24,9 +26,10 @@ uint8_t* sim_flash_base() { return g_sim_flash; }
 namespace host_sim {
 uint64_t g_time_us        = 1000000ULL;
 uint64_t g_aon_epoch      = 0;
-uint64_t g_ds3231_epoch   = 1733500000ULL;
-bool     g_ds3231_present = true;
-bool     g_ds3231_osf     = false;
+    uint64_t g_ds3231_epoch   = 1733500000ULL;
+    bool     g_ds3231_present = true;
+    bool     g_ds3231_osf     = false;
+    int      g_ds3231_writes  = 0;
 } // namespace host_sim
 
 static uint8_t g_last_i2c_reg = 0;
@@ -48,6 +51,7 @@ int i2c_write_timeout_us(i2c_inst_t*, uint8_t, const uint8_t* src, size_t len, b
         tm_val.tm_mon  = bcd_to_dec(src[6] & 0x1F) - 1;
         tm_val.tm_year = bcd_to_dec(src[7]) + 100;
         host_sim::g_ds3231_epoch = static_cast<uint64_t>(timegm(&tm_val));
+        ++host_sim::g_ds3231_writes;
         return 8;
     }
     if (len == 2 && src[0] == 0x0F) {
@@ -80,7 +84,7 @@ int i2c_read_timeout_us(i2c_inst_t*, uint8_t, uint8_t* dst, size_t len, bool, un
 }
 
 // ----------------------------------------------------------------------------
-// Mock API Client Hooks (Simulating External Cloud Database & NTP)
+// Mock API Client Hooks (Simulating Any Server-Agnostic HTTPS Endpoint & SNTP)
 // ----------------------------------------------------------------------------
 namespace {
 struct UploadedRow {
@@ -88,9 +92,10 @@ struct UploadedRow {
     std::array<uint16_t, 16> counters;
 };
 std::vector<UploadedRow> g_db_rows;
+std::string g_last_push_url;
+std::string g_last_auth_token;
 bool g_api_online = true;
 uint64_t g_network_epoch = 1733501000ULL;
-int g_rtc_fault_alerts_sent = 0;
 } // namespace
 
 namespace logger {
@@ -101,29 +106,19 @@ bool api_get_wifi_timestamp(uint64_t& out_epoch) {
     return true;
 }
 
-bool api_upload_measurement(uint64_t epoch_timestamp, const uint16_t counters[16]) {
+bool api_upload_records(const MeasurementRecord* records,
+                        size_t count,
+                        const char* push_url,
+                        const char* auth_token) {
     if (!g_api_online) return false;
-    UploadedRow r{};
-    r.timestamp = epoch_timestamp;
-    std::memcpy(r.counters.data(), counters, 16 * sizeof(uint16_t));
-    g_db_rows.push_back(r);
-    return true;
-}
-
-bool api_upload_batch(const uint64_t timestamps[], const uint16_t counters[][16], size_t count) {
-    if (!g_api_online) return false;
+    g_last_push_url   = push_url ? push_url : "";
+    g_last_auth_token = auth_token ? auth_token : "";
     for (size_t i = 0; i < count; ++i) {
         UploadedRow r{};
-        r.timestamp = timestamps[i];
-        std::memcpy(r.counters.data(), counters[i], 16 * sizeof(uint16_t));
+        r.timestamp = records[i].timestamp;
+        r.counters  = records[i].counters;
         g_db_rows.push_back(r);
     }
-    return true;
-}
-
-bool api_send_rtc_fault_signal(const RtcFaultReport&) {
-    if (!g_api_online) return false;
-    ++g_rtc_fault_alerts_sent;
     return true;
 }
 
@@ -161,6 +156,12 @@ static void test_pio_dma_debounce_16ch() {
 
     logger::pulse_counter_process_samples(samples.data(), samples.size());
 
+    // Non-destructive peek must report counts without resetting
+    std::array<uint16_t, logger::NUM_CHANNELS> peeked{};
+    logger::pulse_counter_peek(peeked);
+    assert(peeked[0] == 2);
+    assert(peeked[1] == 1);
+
     std::array<uint16_t, logger::NUM_CHANNELS> counts{};
     logger::pulse_counter_snapshot_and_reset(counts);
     assert(counts[0] == 2);
@@ -175,8 +176,52 @@ static void test_pio_dma_debounce_16ch() {
     }
 }
 
+static void test_runtime_config_and_url_parser() {
+    logger::ParsedUrl u{};
+    assert(logger::parse_url("https://my-worker.workers.dev/api/ingest?v=1", u));
+    assert(u.use_tls);
+    assert(u.port == 443);
+    assert(std::strcmp(u.host, "my-worker.workers.dev") == 0);
+    assert(std::strcmp(u.path, "/api/ingest?v=1") == 0);
+
+    assert(logger::parse_url("http://192.168.1.50:8080", u));
+    assert(!u.use_tls);
+    assert(u.port == 8080);
+    assert(std::strcmp(u.host, "192.168.1.50") == 0);
+    assert(std::strcmp(u.path, "/") == 0);
+
+    assert(!logger::parse_url("ftp://bad.example.com", u));
+    assert(!logger::parse_url("https://bad host/path", u));
+    assert(!logger::parse_url("https://host:99999/path", u));
+
+    std::memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
+    logger::RuntimeConfig cfg;
+    cfg.init();
+    assert(!cfg.is_from_flash());
+    assert(std::strcmp(cfg.wifi_ssid(), API_WIFI_SSID) == 0);
+
+    assert(cfg.set_wifi("FieldRouter", "secret-pass"));
+    assert(cfg.set_api("https://ingest.example.com/hook", "tok_12345"));
+    assert(cfg.is_from_flash());
+
+    // Simulate reboot and confirm persistence
+    logger::RuntimeConfig rebooted;
+    rebooted.init();
+    assert(rebooted.is_from_flash());
+    assert(std::strcmp(rebooted.wifi_ssid(), "FieldRouter") == 0);
+    assert(std::strcmp(rebooted.wifi_password(), "secret-pass") == 0);
+    assert(std::strcmp(rebooted.push_url(), "https://ingest.example.com/hook") == 0);
+    assert(std::strcmp(rebooted.api_token(), "tok_12345") == 0);
+}
+
 static void test_flash_soa_storage_and_wear_leveling() {
     std::memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
+
+    // Seed runtime config first to prove FlashStorage::clear_all() leaves config intact
+    logger::RuntimeConfig cfg;
+    cfg.init();
+    assert(cfg.set_wifi("FieldNet", "pw123"));
+
     logger::FlashStorage storage;
     storage.init();
     assert(storage.pending_count() == 0);
@@ -210,57 +255,79 @@ static void test_flash_soa_storage_and_wear_leveling() {
     assert(drained == 600);
     assert(rebooted.pending_count() == 0);
     assert(rebooted.tail_index() == 600); // Rotated into Chunk 1 (wear-leveling preserved)
+
+    // Verify clear_all wipes measurements without touching the runtime config sector
+    std::array<uint16_t, 16> dummy{};
+    assert(rebooted.append(1733501000ULL, dummy));
+    assert(rebooted.pending_count() == 1);
+    rebooted.clear_all();
+    assert(rebooted.pending_count() == 0);
+
+    logger::RuntimeConfig cfg_after;
+    cfg_after.init();
+    assert(cfg_after.is_from_flash());
+    assert(std::strcmp(cfg_after.wifi_ssid(), "FieldNet") == 0);
 }
 
-static void test_rtc_drift_and_logger_service() {
+static void test_rtc_sync_and_logger_service() {
     std::memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
     g_db_rows.clear();
-    g_rtc_fault_alerts_sent = 0;
-    host_sim::g_time_us = 1000000ULL;
-    host_sim::g_ds3231_epoch = 1733501000ULL;
+    host_sim::g_time_us        = 1000000ULL;
+    host_sim::g_ds3231_epoch   = 1733501000ULL;
+    host_sim::g_ds3231_osf     = false;
+    host_sim::g_ds3231_present = true;
+    host_sim::g_ds3231_writes  = 0;
+
+    logger::RuntimeConfig cfg;
+    cfg.init();
+    assert(cfg.set_api("https://custom.example.org/data", "live-secret"));
 
     logger::FlashStorage storage;
     storage.init();
     logger::RtcManager rtc;
     rtc.init();
-    logger::LoggerService service(rtc, storage);
+    logger::LoggerService service(rtc, storage, cfg);
 
-    // Online upload syncs RAM + DS3231
+    // 1) Online upload within <=2s of DS3231+AON skips unnecessary DS3231 I2C writes
     g_api_online = true;
-    g_network_epoch = 1733501000ULL;
+    g_network_epoch = 1733501001ULL;
     std::array<uint16_t, 16> c1{};
     c1[3] = 7;
-    service.upload_data(c1, host_sim::g_time_us);
+    assert(service.upload_data(c1, host_sim::g_time_us));
+    assert(host_sim::g_ds3231_writes == 0);
     assert(g_db_rows.size() == 1);
+    assert(g_last_push_url == "https://custom.example.org/data");
+    assert(g_last_auth_token == "live-secret");
 
-    // Go offline, advance 360s, inject huge RTC drift (+900s) -> triggers RTC fault flag
+    // 2) Go offline, advance DS3231 by 360s, store offline record directly from DS3231
     g_api_online = false;
-    host_sim::g_time_us += 360ULL * 1000000ULL;
-    host_sim::g_ds3231_epoch = 1733501000ULL + 1260ULL;
+    host_sim::g_time_us      += 360ULL * 1000000ULL;
+    host_sim::g_ds3231_epoch  = 1733501360ULL;
     std::array<uint16_t, 16> c2{};
     c2[3] = 4;
     service.store_data(c2, host_sim::g_time_us);
-    assert(rtc.has_rtc_fault());
     assert(storage.pending_count() == 1);
 
-    // Come back online -> uploads new record, sends RTC fault signal, and drains stored backlog
+    // 3) Come back online with >2s delta -> updates DS3231+AON and drains backlog
     g_api_online = true;
     host_sim::g_time_us += 360ULL * 1000000ULL;
-    g_network_epoch = 1733501720ULL;
+    g_network_epoch = 1733501720ULL; // DS3231 still at 1733501360 -> delta > 2s
     std::array<uint16_t, 16> c3{};
     c3[3] = 2;
-    service.upload_data(c3, host_sim::g_time_us);
+    assert(service.upload_data(c3, host_sim::g_time_us));
+    assert(host_sim::g_ds3231_writes == 1);
+    assert(host_sim::g_ds3231_epoch == 1733501720ULL);
 
-    assert(!rtc.has_rtc_fault());
-    assert(g_rtc_fault_alerts_sent == 1);
     assert(storage.pending_count() == 0);
     assert(g_db_rows.size() == 3);
+    assert(g_db_rows[2].timestamp == 1733501360ULL);
 }
 
 int main() {
     test_pio_dma_debounce_16ch();
+    test_runtime_config_and_url_parser();
     test_flash_soa_storage_and_wear_leveling();
-    test_rtc_drift_and_logger_service();
-    std::printf("ALL HOST TESTS PASSED (16ch PIO+DMA filter, Flash SoA wear-leveling, DS3231 drift alert, batch upload)\n");
+    test_rtc_sync_and_logger_service();
+    std::printf("ALL HOST TESTS PASSED (16ch PIO+DMA filter, runtime Flash config, Flash SoA, conditional RTC sync, HTTPS upload)\n");
     return 0;
 }

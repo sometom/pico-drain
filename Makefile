@@ -25,6 +25,7 @@ test:
 		-Iinclude -Itests/pico_stubs \
 		src/pulse_counter.cpp \
 		src/rtc_manager.cpp \
+		src/runtime_config.cpp \
 		src/storage.cpp \
 		src/logger_service.cpp \
 		tests/host_test.cpp \

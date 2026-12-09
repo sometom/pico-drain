@@ -182,6 +182,14 @@ void pulse_counter_snapshot_and_reset(std::array<uint16_t, NUM_CHANNELS>& out_co
     spin_unlock(g_counter_lock, saved_irq);
 }
 
+void pulse_counter_peek(std::array<uint16_t, NUM_CHANNELS>& out_counters) {
+    const uint32_t saved_irq = spin_lock_blocking(g_counter_lock);
+    for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
+        out_counters[ch] = g_counters[ch];
+    }
+    spin_unlock(g_counter_lock, saved_irq);
+}
+
 bool pulse_counter_pop_snapshot(IntervalSnapshot& out_snapshot) {
     const uint32_t saved_irq = spin_lock_blocking(g_queue_lock);
     if (g_q_count == 0) {

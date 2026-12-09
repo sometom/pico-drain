@@ -2,13 +2,16 @@
 
 ## 1. Project Structure
 
-- `include/api.h`: User-editable Wi-Fi credentials, NTP host, REST endpoints, and Bearer token (pre-populated with dummy defaults so the project builds immediately).
-- `include/config.hpp`: Channel GPIO mapping, `DIFF_SECONDS = 360`, `DEBOUNCE_MS = 50`, Flash SoA layout, DS3231 pins, and RTC fault thresholds.
-- `include/lwipopts.h`: Minimal lwIP configuration for Pico 2 W threadsafe background networking.
+- `include/api.h`: Default Wi-Fi credentials, HTTPS push URL, Bearer token, and SNTP host (overridable over USB serial without recompiling).
+- `include/config.hpp`: Channel GPIO mapping, `DIFF_SECONDS = 360`, `DEBOUNCE_MS = 50`, Flash SoA layout, config sector size, DS3231 pins, and RTC sync threshold.
+- `include/flash_helpers.hpp`: Shared flash-safe erase/program/read-modify-write primitives and uncached XIP alias read helper.
+- `include/log.hpp`: Timestamped Core 0 USB serial logging helper (`log_line`), shared 16-channel formatter, and interactive pause toggle.
+- `include/lwipopts.h` & `include/mbedtls_config.h`: lwIP `altcp_tls` + mbedTLS TLS 1.2 client configuration (`include/ca_certs.hpp` public Root CA bundle).
 - `src/pulse_sampler.pio` & `src/pulse_counter.cpp`: `1 kHz` PIO pin sampler + ping-pong SRAM DMA feeding Core 1's `3 ms` glitch filter, `50 ms` debounce, and `360 s` snapshot queue.
+- `src/runtime_config.cpp` & `src/serial_cli.cpp`: CRC32-protected 4 KB Flash config sector and non-blocking Core 0 USB serial debug/config console.
 - `src/storage.cpp`: Two-array Flash SoA (`uint64_t timestamps[12800]`, `uint16_t counters[12800][16]`) using `XIP_NOCACHE_NOALLOC_BASE` reads and rotating wear-leveling.
-- `src/rtc_manager.cpp`: Coin-cell DS3231 (I2C0 GP4/GP5) with 9-clock bus recovery, RP2350 Always-On Timer fallback, and RAM drift fault flagging.
-- `src/wifi_manager.cpp` & `src/api_client.cpp`: Non-blocking CYW43 Wi-Fi reconnect loop plus lwIP SNTP & single/batch HTTP/1.1 client.
+- `src/rtc_manager.cpp`: Coin-cell DS3231 (I2C0 GP4/GP5) with 9-clock bus recovery and RP2350 Always-On Timer fallback (updates hardware clocks from SNTP only when needed).
+- `src/wifi_manager.cpp` & `src/api_client.cpp`: Non-blocking CYW43 Wi-Fi reconnect loop plus lwIP SNTP & single-endpoint HTTPS/TLS 1.2 client.
 - `src/logger_service.cpp` & `src/main.cpp`: Core 0 upload/store orchestrator with hardware watchdog supervision.
 - `tests/`: Host-compilable verification suite (`make test`) using Pico SDK stubs.
 
@@ -94,34 +97,62 @@
    - *How*: PIO instructions run in PIO SRAM; DMA buffers and Core 1's sample processor (`__not_in_flash_func`) execute in SRAM. All Flash storage reads use RP2350's uncached alias (`XIP_NOCACHE_NOALLOC_BASE`, `0x14000000`) instead of cached `XIP_BASE` (`0x10000000`).
    - *Why*: Scanning 12,800 Flash records via `XIP_BASE` would evict hot `lwIP`/Wi-Fi code from the `16 KB` XIP cache and risk stale cache reads after writes. Placing only hot acquisition paths in SRAM preserves SRAM compared to a full `copy_to_ram` binary while staying immune to XIP Flash-erase pauses.
 
-5. **Minimal Two-Array Flash Storage & Wear-Leveling**
-   - *How*: Reserves `500 KB` (`125` sectors of `4 KB`) at the top of 4 MB Flash as two separate Structure-of-Arrays: `uint64_t timestamps[12800]` (`25` sectors) and `uint16_t counters[12800][16]` (`100` sectors). `counters` are written before `timestamps` for power-fail atomicity; uploaded records are marked `0ULL` (`1 → 0`, no erase); `tail_idx_` rotates forward across all 25 chunks rather than resetting to `0`.
-   - *Why*: Eliminates filesystem/JSON overhead (`40 B/record` ≈ `53 days` offline at 6-minute intervals), prevents re-uploading cleared entries after mid-backlog drops, and equalizes `4 KB` sector wear without extra metadata sectors.
+5. **Minimal Two-Array Flash Storage & Dedicated Config Sector**
+   - *How*: Reserves `500 KB` (`125` sectors of `4 KB`) at the top of 4 MB Flash as two separate Structure-of-Arrays: `uint64_t timestamps[12800]` (`25` sectors) and `uint16_t counters[12800][16]` (`100` sectors), plus `1` isolated `4 KB` sector directly below it (`CRC32`-protected) for runtime Wi-Fi SSID/password and push URL/token. `counters` are written before `timestamps`; uploaded records are marked `0ULL`; `tail_idx_` rotates forward across all 25 chunks.
+   - *Why*: Eliminates filesystem/JSON overhead (`40 B/record` ≈ `53 days` offline at 6-minute intervals), prevents re-uploading cleared entries, equalizes sector wear, and allows updating Wi-Fi or server settings via USB without wiping stored readings or recompiling.
 
-6. **DS3231 Coin-Cell RTC & Drift Detection**
-   - *How*: Boot runs a 9-clock I2C0 SCL recovery pulse (unsticking SDA after brownouts) and checks the DS3231 Oscillator Stop Flag (`OSF`), falling back to RP2350's Always-On Timer if absent. Wi-Fi time updates both clocks and RAM; offline sampling compares RTC time against `last_ram_ts + elapsed_uptime` and queues `/api/v1/alerts/rtc-fault` if drift exceeds `120 s`.
-   - *Why*: RP2350's internal timer loses wall-clock time on total power loss; the coin-cell DS3231 survives battery swaps, while RAM drift comparison catches dying coin cells or failing oscillators early.
+6. **DS3231 Coin-Cell RTC & AON Fallback**
+   - *How*: Boot runs a 9-clock I2C0 SCL recovery pulse (unsticking SDA after brownouts) and checks the DS3231 Oscillator Stop Flag (`OSF`), falling back to RP2350's Always-On Timer if absent or invalid. When SNTP returns network time, DS3231 and AON are updated only if `OSF` is set or their current time differs by more than `2 s` (`RTC_SYNC_THRESHOLD_SEC`).
+   - *Why*: RP2350's internal timer loses wall-clock time on total power loss while DS3231 survives battery swaps; skipping redundant writes avoids needless I2C traffic every 6-minute upload, and clock-health anomaly checks are handled server-side.
 
-7. **Watchdog & Batched Cloud Recovery**
-   - *How*: An `8 s` hardware watchdog resets the Pico if Core 0 hangs or Core 1's heartbeat stalls (`> 4 s`), tracking reset counts in `watchdog_hw->scratch[1]`. Offline records drain in batches (`API_BATCH_SIZE = 16`) and are cleared only on HTTP `2xx`.
-   - *Why*: Field Wi-Fi/lwIP lockups must self-heal unattended, and batching cuts TCP handshake overhead by 16x during multi-day outage recovery.
+7. **Watchdog & Batched HTTPS Cloud Recovery**
+   - *How*: An `8 s` hardware watchdog resets the Pico if Core 0 hangs or Core 1's heartbeat stalls (`> 4 s`), tracking reset counts in `watchdog_hw->scratch[1]`. Live and offline records post in batches (`API_BATCH_SIZE = 16`) over TLS 1.2 (`lwIP altcp_tls` + `mbedTLS`) and are cleared from Flash only on `HTTP 2xx`.
+   - *Why*: Field Wi-Fi/TLS lockups self-heal unattended, batching cuts TLS handshake overhead by 16x during outage recovery, and a single uniform endpoint keeps the firmware server-agnostic.
 
 ---
 
-## 4. Build, Test & Flash Instructions
+## 4. Server API Contract (Single Server-Agnostic Endpoint)
+
+All uploads are sent as an HTTP/1.1 `POST` over TLS 1.2 (HTTPS, or HTTP if `http://` is explicitly configured) to the configured **Push URL** with `Content-Type: application/json` and `Authorization: Bearer <API_AUTH_TOKEN>` (if a token is configured):
+
+```json
+{
+  "device_id": "lysimeter-pico2w-01",
+  "records": [
+    {"timestamp": 1733501000, "counters": [0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+    {"timestamp": 1733501360, "counters": [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}
+  ]
+}
+```
+- **Live uploads** send `1` record in `"records"`; **backlog recovery** sends up to `API_BATCH_SIZE = 16` records per request.
+- **Expected response**: Any HTTP `2xx` status (`200`/`201`/`202`/`204`). Non-`2xx` falls back to Flash storage. Deduplication on `(device_id, timestamp)` is handled server-side.
+- **Network Time**: Synced via SNTP (UDP port `123` to `API_NTP_SERVER_HOST`, `pool.ntp.org`).
+
+---
+
+## 5. Build, Test, Flash & USB Serial Console
 
 1. **Run host unit & integration tests** (no Pico hardware required):
    ```bash
    make test
    ```
-2. **Edit `include/api.h`** with your field Wi-Fi SSID/password, server host/port, endpoints, and Bearer token.
+2. *(Optional)* **Edit `include/api.h`** if you want custom compile-time defaults (otherwise you can configure Wi-Fi, Push URL, and Token over USB serial after flashing).
 3. **Build the Pico 2 W `.uf2`** (requires `pico-sdk` 2.1.1+, `picotool`, `cmake`, `ninja`, and `gcc-arm-none-eabi`; see `alpine.md` for Alpine Linux setup):
    ```bash
    export PICO_SDK_PATH=/path/to/pico-sdk
    make
    ```
 4. **Flash**: Hold **BOOTSEL**, connect the Pico 2 W over USB, and copy `build/drainage_logger.uf2` to the `RP2350` mass-storage drive (or run `make flash`).
-5. **CI & GitHub Releases (`.github/workflows/release.yml`)**:
-   - Pushes to `main`/`master` and pull requests run `make test`, build `drainage_logger.uf2`, and upload it as a workflow artifact.
-   - Pushing a `v*` tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`) automatically publishes a GitHub Release with `drainage_logger.uf2` attached.
+5. **USB Serial Console & Diagnostics (`115200` baud)**:
+   Plug the Pico 2 W into a laptop via USB and open a serial terminal (`screen /dev/ttyACM0 115200` on Linux, `screen /dev/tty.usbmodem* 115200` on macOS, or PuTTY on Windows). Serial polling runs non-blocking on Core 0 only and never pauses unattended outdoor boot. Type `help` (or `help <topic>` for `wifi`, `api`, `data`, `rtc`, `push`, `logs`) for options, descriptions, and usage examples:
+   - `wifi set` / `api set` / `config` / `config clear`: Set Wi-Fi SSID/password and HTTPS Push URL/Bearer token into Flash without recompiling (passwords and tokens are masked on display).
+   - `wifi state` / `wifi reconnect`: Inspect live CYW43 link state, IPv4 address, RSSI, and retry backoff, or force a reconnect.
+   - `status`: Show uptime, Wi-Fi state, pending Flash count, Core 1 heartbeat age, watchdog resets, and live current-interval 16-channel counts.
+   - `data [n]` / `data clear CONFIRM`: Inspect queued Flash records or clear workbench test data.
+   - `rtc` / `rtc sync` / `rtc set <epoch>`: Inspect DS3231 (`OSF` flag) and internal AON timer, sync from SNTP if needed, or set the clock manually.
+   - `push` / `push backlog`: Snapshot counters now and upload immediately, or drain queued Flash records.
+   - `logs on|off`: Toggle background log lines while typing commands.
+6. **CI & GitHub Releases (`.github/workflows/release.yml`)**:
+   - Every push to `main`/`master` and every manual workflow run runs `make test`, builds `drainage_logger.uf2`, computes `drainage_logger.uf2.sha256`, and publishes a new tagged GitHub Release (`build-YYYYMMDD.<run>-<sha>`) with both files attached (pull requests upload workflow artifacts only).
+   - Pushing a `v*` tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`) publishes a GitHub Release using that exact version tag.
 

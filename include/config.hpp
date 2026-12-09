@@ -33,6 +33,7 @@ inline constexpr uint32_t TS_STORAGE_SECTORS         = FLASH_CHUNK_COUNT;     //
 inline constexpr uint32_t CNT_STORAGE_SECTORS        = FLASH_CHUNK_COUNT * 4; // 100 sectors
 inline constexpr uint32_t TOTAL_STORAGE_SECTORS      = TS_STORAGE_SECTORS + CNT_STORAGE_SECTORS;
 inline constexpr uint32_t TOTAL_STORAGE_BYTES        = TOTAL_STORAGE_SECTORS * 4096U;
+inline constexpr uint32_t CONFIG_STORAGE_BYTES       = 4096U; // 1 sector directly below data ring
 
 // RTC Configuration
 // 1 = Coin-cell DS3231 on I2C0 (GP4 SDA / GP5 SCL) with RP2350 Always-On Timer fallback
@@ -42,7 +43,7 @@ inline constexpr uint8_t  DS3231_I2C_SCL_PIN         = 5;
 inline constexpr uint8_t  DS3231_I2C_ADDR            = 0x68;
 
 inline constexpr uint64_t MIN_VALID_EPOCH_SEC        = 1704067200ULL; // 2024-01-01T00:00:00Z
-inline constexpr int64_t  RTC_FAULT_THRESHOLD_SEC    = 120;           // Max allowable drift
+inline constexpr uint64_t RTC_SYNC_THRESHOLD_SEC     = 2ULL;          // Only write DS3231/AON when SNTP differs > 2s
 
 // Wi-Fi Backoff
 inline constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS    = 15000;

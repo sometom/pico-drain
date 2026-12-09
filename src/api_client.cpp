@@ -1,24 +1,52 @@
 #include "api.h"
+#include "ca_certs.hpp"
 #include "config.hpp"
+#include "log.hpp"
+#include "runtime_config.hpp"
 
 #include "hardware/watchdog.h"
+#include "lwip/altcp.h"
+#include "lwip/altcp_tcp.h"
+#include "lwip/altcp_tls.h"
 #include "lwip/dns.h"
 #include "lwip/ip_addr.h"
 #include "lwip/pbuf.h"
-#include "lwip/tcp.h"
 #include "lwip/udp.h"
+#include "mbedtls/ssl.h"
+#include "pico/aon_timer.h"
 #include "pico/cyw43_arch.h"
 #include "pico/stdlib.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+
+extern "C" time_t logger_mbedtls_time(time_t* t) {
+    struct timespec ts{};
+    aon_timer_get_time(&ts);
+    const time_t now = (ts.tv_sec >= static_cast<time_t>(logger::MIN_VALID_EPOCH_SEC))
+                       ? ts.tv_sec
+                       : static_cast<time_t>(logger::MIN_VALID_EPOCH_SEC);
+    if (t) *t = now;
+    return now;
+}
 
 namespace logger {
 
 namespace {
 
 constexpr uint64_t NTP_UNIX_OFFSET = 2208988800ULL;
+
+template <typename Pred>
+bool wait_until_or_timeout(Pred&& done, uint32_t timeout_ms) {
+    const uint32_t start = to_ms_since_boot(get_absolute_time());
+    while (!done() && (to_ms_since_boot(get_absolute_time()) - start) < timeout_ms) {
+        watchdog_update();
+        sleep_ms(20);
+    }
+    return done();
+}
 
 struct DnsWait {
     volatile bool done = false;
@@ -49,15 +77,15 @@ bool resolve_host(const char* host, ip_addr_t& out_ip, uint32_t timeout_ms) {
         return true;
     }
     if (err != ERR_INPROGRESS) {
+        log_line("API", "DNS start failed for %s (err=%d)", host, static_cast<int>(err));
         return false;
     }
 
-    const uint32_t start = to_ms_since_boot(get_absolute_time());
-    while (!wait.done && (to_ms_since_boot(get_absolute_time()) - start) < timeout_ms) {
-        watchdog_update();
-        sleep_ms(20);
+    wait_until_or_timeout([&]() { return wait.done; }, timeout_ms);
+    if (!wait.done || ip_addr_isany(&wait.addr)) {
+        log_line("API", "DNS resolve failed for %s", host);
+        return false;
     }
-    if (!wait.done || ip_addr_isany(&wait.addr)) return false;
     out_ip = wait.addr;
     return true;
 }
@@ -87,7 +115,158 @@ void ntp_recv_cb(void* arg, struct udp_pcb*, struct pbuf* p, const ip_addr_t*, u
     if (p) pbuf_free(p);
 }
 
-bool fetch_sntp_epoch(uint64_t& out_epoch) {
+struct HttpTxState {
+    const char* request = nullptr;
+    size_t      request_len = 0;
+    volatile bool finished = false;
+    volatile bool failed   = false;
+    int           status_code = 0;
+    char          rx_buf[512] = {0};
+    size_t        rx_len = 0;
+    struct altcp_pcb* pcb = nullptr;
+};
+
+err_t http_recv_cb(void* arg, struct altcp_pcb* pcb, struct pbuf* p, err_t err) {
+    auto* st = static_cast<HttpTxState*>(arg);
+    if (!p || err != ERR_OK) {
+        if (p) pbuf_free(p);
+        if (err != ERR_OK) st->failed = true;
+        st->finished = true;
+        return ERR_OK;
+    }
+    const size_t copy_len = (p->tot_len < sizeof(st->rx_buf) - 1 - st->rx_len)
+                          ? p->tot_len
+                          : (sizeof(st->rx_buf) - 1 - st->rx_len);
+    if (copy_len > 0) {
+        pbuf_copy_partial(p, st->rx_buf + st->rx_len, static_cast<u16_t>(copy_len), 0);
+        st->rx_len += copy_len;
+        st->rx_buf[st->rx_len] = '\0';
+    }
+    altcp_recved(pcb, p->tot_len);
+    pbuf_free(p);
+
+    if (st->status_code == 0 && std::strncmp(st->rx_buf, "HTTP/1.", 7) == 0) {
+        const char* sp = std::strchr(st->rx_buf, ' ');
+        if (sp) st->status_code = std::atoi(sp + 1);
+    }
+    return ERR_OK;
+}
+
+void http_err_cb(void* arg, err_t) {
+    auto* st = static_cast<HttpTxState*>(arg);
+    st->pcb = nullptr;
+    st->failed = true;
+    st->finished = true;
+}
+
+err_t http_connected_cb(void* arg, struct altcp_pcb* pcb, err_t err) {
+    auto* st = static_cast<HttpTxState*>(arg);
+    if (err != ERR_OK) {
+        st->failed = true;
+        st->finished = true;
+        return err;
+    }
+    const err_t wr = altcp_write(pcb, st->request, static_cast<u16_t>(st->request_len), TCP_WRITE_FLAG_COPY);
+    if (wr != ERR_OK) {
+        st->failed = true;
+        st->finished = true;
+        return wr;
+    }
+    altcp_output(pcb);
+    return ERR_OK;
+}
+
+struct altcp_tls_config* shared_tls_config() {
+    static struct altcp_tls_config* s_tls_cfg = nullptr;
+    if (!s_tls_cfg) {
+        s_tls_cfg = altcp_tls_create_config_client(
+            reinterpret_cast<const u8_t*>(ROOT_CA_BUNDLE_PEM),
+            sizeof(ROOT_CA_BUNDLE_PEM));
+        if (!s_tls_cfg) {
+            log_line("API", "Failed to initialize mbedTLS Root CA config");
+        }
+    }
+    return s_tls_cfg;
+}
+
+bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& out_status) {
+    ip_addr_t server_ip{};
+    if (!resolve_host(url.host, server_ip, API_HTTP_TIMEOUT_MS)) return false;
+
+    HttpTxState st{};
+    st.request = raw_request;
+    st.request_len = std::strlen(raw_request);
+
+    cyw43_arch_lwip_begin();
+    if (url.use_tls) {
+        struct altcp_tls_config* tls_cfg = shared_tls_config();
+        if (!tls_cfg) {
+            cyw43_arch_lwip_end();
+            return false;
+        }
+        st.pcb = altcp_tls_new(tls_cfg, IP_GET_TYPE(&server_ip));
+        if (st.pcb) {
+            auto* ssl = static_cast<mbedtls_ssl_context*>(altcp_tls_context(st.pcb));
+            if (ssl) {
+                mbedtls_ssl_set_hostname(ssl, url.host);
+            }
+        }
+    } else {
+        st.pcb = altcp_tcp_new_ip_type(IP_GET_TYPE(&server_ip));
+    }
+
+    if (!st.pcb) {
+        cyw43_arch_lwip_end();
+        log_line("API", "Failed to allocate %s socket", url.use_tls ? "TLS" : "TCP");
+        return false;
+    }
+
+    altcp_arg(st.pcb, &st);
+    altcp_recv(st.pcb, http_recv_cb);
+    altcp_err(st.pcb, http_err_cb);
+    const err_t err = altcp_connect(st.pcb, &server_ip, url.port, http_connected_cb);
+    cyw43_arch_lwip_end();
+
+    if (err != ERR_OK) {
+        cyw43_arch_lwip_begin();
+        if (st.pcb) altcp_abort(st.pcb);
+        cyw43_arch_lwip_end();
+        log_line("API", "%s connect start failed (%d)", url.use_tls ? "TLS" : "TCP", static_cast<int>(err));
+        return false;
+    }
+
+    wait_until_or_timeout(
+        [&]() {
+            return st.finished ||
+                   (st.status_code >= 200 && std::strstr(st.rx_buf, "\r\n\r\n") != nullptr);
+        },
+        API_HTTP_TIMEOUT_MS);
+
+    cyw43_arch_lwip_begin();
+    if (st.pcb) {
+        altcp_arg(st.pcb, nullptr);
+        altcp_recv(st.pcb, nullptr);
+        altcp_err(st.pcb, nullptr);
+        if (altcp_close(st.pcb) != ERR_OK) {
+            altcp_abort(st.pcb);
+        }
+    }
+    cyw43_arch_lwip_end();
+
+    if (st.failed || st.status_code == 0) {
+        log_line("API", "%s request failed (%s:%u)",
+                 url.use_tls ? "HTTPS" : "HTTP",
+                 url.host,
+                 static_cast<unsigned>(url.port));
+        return false;
+    }
+    out_status = st.status_code;
+    return true;
+}
+
+} // namespace
+
+bool api_get_wifi_timestamp(uint64_t& out_epoch) {
     ip_addr_t ntp_ip{};
     if (!resolve_host(API_NTP_SERVER_HOST, ntp_ip, API_NTP_TIMEOUT_MS)) return false;
 
@@ -108,207 +287,33 @@ bool fetch_sntp_epoch(uint64_t& out_epoch) {
     }
     cyw43_arch_lwip_end();
 
-    const uint32_t start = to_ms_since_boot(get_absolute_time());
-    while (!wait.done && (to_ms_since_boot(get_absolute_time()) - start) < API_NTP_TIMEOUT_MS) {
-        watchdog_update();
-        sleep_ms(20);
-    }
+    wait_until_or_timeout([&]() { return wait.done; }, API_NTP_TIMEOUT_MS);
 
     cyw43_arch_lwip_begin();
     udp_remove(pcb);
     cyw43_arch_lwip_end();
 
-    if (!wait.done || wait.epoch < MIN_VALID_EPOCH_SEC) return false;
+    if (!wait.done || wait.epoch < MIN_VALID_EPOCH_SEC) {
+        log_line("TIME", "SNTP sync failed (%s)", API_NTP_SERVER_HOST);
+        return false;
+    }
     out_epoch = wait.epoch;
+    log_line("TIME", "SNTP sync epoch=%llu", static_cast<unsigned long long>(out_epoch));
     return true;
 }
 
-struct HttpTxState {
-    const char* request = nullptr;
-    size_t      request_len = 0;
-    volatile bool finished = false;
-    volatile bool failed   = false;
-    int           status_code = 0;
-    char          rx_buf[512] = {0};
-    size_t        rx_len = 0;
-    struct tcp_pcb* pcb = nullptr;
-};
+bool api_upload_records(const MeasurementRecord* records,
+                        size_t count,
+                        const char* push_url,
+                        const char* auth_token) {
+    if (count == 0 || !records) return true;
 
-err_t http_recv_cb(void* arg, struct tcp_pcb* tpcb, struct pbuf* p, err_t err) {
-    auto* st = static_cast<HttpTxState*>(arg);
-    if (!p || err != ERR_OK) {
-        if (p) pbuf_free(p);
-        st->finished = true;
-        return ERR_OK;
-    }
-    const size_t copy_len = (p->tot_len < sizeof(st->rx_buf) - 1 - st->rx_len)
-                          ? p->tot_len
-                          : (sizeof(st->rx_buf) - 1 - st->rx_len);
-    if (copy_len > 0) {
-        pbuf_copy_partial(p, st->rx_buf + st->rx_len, static_cast<u16_t>(copy_len), 0);
-        st->rx_len += copy_len;
-        st->rx_buf[st->rx_len] = '\0';
-    }
-    tcp_recved(tpcb, p->tot_len);
-    pbuf_free(p);
-
-    if (st->status_code == 0 && std::strncmp(st->rx_buf, "HTTP/1.", 7) == 0) {
-        const char* sp = std::strchr(st->rx_buf, ' ');
-        if (sp) st->status_code = std::atoi(sp + 1);
-    }
-    return ERR_OK;
-}
-
-void http_err_cb(void* arg, err_t) {
-    auto* st = static_cast<HttpTxState*>(arg);
-    st->pcb = nullptr;
-    st->failed = true;
-    st->finished = true;
-}
-
-err_t http_connected_cb(void* arg, struct tcp_pcb* tpcb, err_t err) {
-    auto* st = static_cast<HttpTxState*>(arg);
-    if (err != ERR_OK) {
-        st->failed = true;
-        st->finished = true;
-        return err;
-    }
-    tcp_write(tpcb, st->request, static_cast<u16_t>(st->request_len), TCP_WRITE_FLAG_COPY);
-    tcp_output(tpcb);
-    return ERR_OK;
-}
-
-bool perform_http_request(const char* raw_request, int& out_status, char* out_body, size_t out_body_sz) {
-    ip_addr_t server_ip{};
-    if (!resolve_host(API_SERVER_HOST, server_ip, API_HTTP_TIMEOUT_MS)) return false;
-
-    HttpTxState st{};
-    st.request = raw_request;
-    st.request_len = std::strlen(raw_request);
-
-    cyw43_arch_lwip_begin();
-    st.pcb = tcp_new_ip_type(IP_GET_TYPE(&server_ip));
-    if (!st.pcb) {
-        cyw43_arch_lwip_end();
-        return false;
-    }
-    tcp_arg(st.pcb, &st);
-    tcp_recv(st.pcb, http_recv_cb);
-    tcp_err(st.pcb, http_err_cb);
-    const err_t err = tcp_connect(st.pcb, &server_ip, API_SERVER_PORT, http_connected_cb);
-    cyw43_arch_lwip_end();
-
-    if (err != ERR_OK) {
-        cyw43_arch_lwip_begin();
-        if (st.pcb) tcp_abort(st.pcb);
-        cyw43_arch_lwip_end();
+    ParsedUrl url{};
+    if (!parse_url(push_url, url)) {
+        log_line("API", "Invalid push URL configured");
         return false;
     }
 
-    const uint32_t start = to_ms_since_boot(get_absolute_time());
-    while (!st.finished && (to_ms_since_boot(get_absolute_time()) - start) < API_HTTP_TIMEOUT_MS) {
-        watchdog_update();
-        if (st.status_code >= 200 && std::strstr(st.rx_buf, "\r\n\r\n") != nullptr) {
-            break;
-        }
-        sleep_ms(20);
-    }
-
-    cyw43_arch_lwip_begin();
-    if (st.pcb) {
-        tcp_arg(st.pcb, nullptr);
-        tcp_recv(st.pcb, nullptr);
-        tcp_err(st.pcb, nullptr);
-        if (tcp_close(st.pcb) != ERR_OK) tcp_abort(st.pcb);
-    }
-    cyw43_arch_lwip_end();
-
-    if (st.failed || st.status_code == 0) return false;
-    out_status = st.status_code;
-    if (out_body && out_body_sz > 0) {
-        const char* body = std::strstr(st.rx_buf, "\r\n\r\n");
-        if (body) {
-            std::snprintf(out_body, out_body_sz, "%s", body + 4);
-        } else {
-            out_body[0] = '\0';
-        }
-    }
-    return true;
-}
-
-bool http_post_json(const char* path, const char* json_body) {
-    char req[2560];
-    const int n = std::snprintf(
-        req, sizeof(req),
-        "POST %s HTTP/1.1\r\n"
-        "Host: %s\r\n"
-        "Content-Type: application/json\r\n"
-        "Authorization: Bearer %s\r\n"
-        "Connection: close\r\n"
-        "Content-Length: %zu\r\n\r\n"
-        "%s",
-        path, API_SERVER_HOST, API_AUTH_TOKEN, std::strlen(json_body), json_body);
-
-    if (n <= 0 || static_cast<size_t>(n) >= sizeof(req)) return false;
-
-    int status = 0;
-    if (!perform_http_request(req, status, nullptr, 0)) return false;
-    return status >= 200 && status < 300;
-}
-
-} // namespace
-
-bool api_get_wifi_timestamp(uint64_t& out_epoch) {
-    if (fetch_sntp_epoch(out_epoch)) {
-        return true;
-    }
-
-#if API_USE_HTTP_TIME_FALLBACK
-    char req[384];
-    std::snprintf(
-        req, sizeof(req),
-        "GET %s HTTP/1.1\r\n"
-        "Host: %s\r\n"
-        "Authorization: Bearer %s\r\n"
-        "Connection: close\r\n\r\n",
-        API_TIME_PATH, API_SERVER_HOST, API_AUTH_TOKEN);
-
-    int status = 0;
-    char body[256] = {0};
-    if (perform_http_request(req, status, body, sizeof(body)) && status >= 200 && status < 300) {
-        const char* p = std::strstr(body, "\"epoch\"");
-        if (p) {
-            p = std::strchr(p, ':');
-            if (p) {
-                const uint64_t parsed = std::strtoull(p + 1, nullptr, 10);
-                if (parsed >= MIN_VALID_EPOCH_SEC) {
-                    out_epoch = parsed;
-                    return true;
-                }
-            }
-        }
-    }
-#endif
-    return false;
-}
-
-bool api_upload_measurement(uint64_t epoch_timestamp, const uint16_t counters[16]) {
-    char body[384];
-    int pos = std::snprintf(
-        body, sizeof(body),
-        "{\"device_id\":\"%s\",\"timestamp\":%llu,\"counters\":[",
-        API_DEVICE_ID, static_cast<unsigned long long>(epoch_timestamp));
-
-    for (size_t i = 0; i < 16; ++i) {
-        pos += std::snprintf(
-            body + pos, sizeof(body) - static_cast<size_t>(pos),
-            "%u%s", counters[i], (i < 15) ? "," : "]}");
-    }
-    return http_post_json(API_UPLOAD_PATH, body);
-}
-
-bool api_upload_batch(const uint64_t timestamps[], const uint16_t counters[][16], size_t count) {
-    if (count == 0) return true;
     char body[2048];
     int pos = std::snprintf(
         body, sizeof(body),
@@ -321,32 +326,55 @@ bool api_upload_batch(const uint64_t timestamps[], const uint16_t counters[][16]
             body + pos, sizeof(body) - static_cast<size_t>(pos),
             "%s{\"timestamp\":%llu,\"counters\":[",
             (r > 0) ? "," : "",
-            static_cast<unsigned long long>(timestamps[r]));
-        for (size_t c = 0; c < 16; ++c) {
+            static_cast<unsigned long long>(records[r].timestamp));
+        for (size_t c = 0; c < NUM_CHANNELS; ++c) {
             pos += std::snprintf(
                 body + pos, sizeof(body) - static_cast<size_t>(pos),
-                "%u%s", counters[r][c], (c < 15) ? "," : "]}");
+                "%u%s",
+                static_cast<unsigned>(records[r].counters[c]),
+                (c + 1 < NUM_CHANNELS) ? "," : "]}");
         }
     }
     pos += std::snprintf(body + pos, sizeof(body) - static_cast<size_t>(pos), "]}");
     if (pos <= 0 || static_cast<size_t>(pos) >= sizeof(body)) return false;
 
-    return http_post_json(API_BATCH_UPLOAD_PATH, body);
-}
+    const bool default_port = (url.use_tls && url.port == 443) || (!url.use_tls && url.port == 80);
+    char host_hdr[144];
+    if (default_port) {
+        std::snprintf(host_hdr, sizeof(host_hdr), "%s", url.host);
+    } else {
+        std::snprintf(host_hdr, sizeof(host_hdr), "%s:%u", url.host, static_cast<unsigned>(url.port));
+    }
 
-bool api_send_rtc_fault_signal(const RtcFaultReport& report) {
-    char body[384];
-    std::snprintf(
-        body, sizeof(body),
-        "{\"device_id\":\"%s\",\"alert\":\"rtc_malfunction\","
-        "\"last_ram_timestamp\":%llu,\"expected_timestamp\":%llu,"
-        "\"observed_rtc_timestamp\":%llu,\"drift_seconds\":%lld}",
-        API_DEVICE_ID,
-        static_cast<unsigned long long>(report.last_ram_timestamp),
-        static_cast<unsigned long long>(report.expected_timestamp),
-        static_cast<unsigned long long>(report.observed_rtc_timestamp),
-        static_cast<long long>(report.drift_seconds));
-    return http_post_json(API_RTC_FAULT_PATH, body);
+    char auth_hdr[192]{};
+    if (auth_token && auth_token[0] != '\0') {
+        std::snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s\r\n", auth_token);
+    }
+
+    char req[2560];
+    const int n = std::snprintf(
+        req, sizeof(req),
+        "POST %s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "Content-Type: application/json\r\n"
+        "%s"
+        "Connection: close\r\n"
+        "Content-Length: %d\r\n\r\n"
+        "%s",
+        url.path, host_hdr, auth_hdr, pos, body);
+
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(req)) {
+        log_line("API", "HTTP request buffer overflow");
+        return false;
+    }
+
+    int status = 0;
+    if (!perform_http_request(url, req, status)) return false;
+    if (status < 200 || status >= 300) {
+        log_line("API", "POST %s returned HTTP %d", url.path, status);
+        return false;
+    }
+    return true;
 }
 
 } // namespace logger
