@@ -1,3 +1,7 @@
+/**
+ * @file logger_service.hpp
+ * @brief Core 0 upload/offline-storage orchestrator, backlog flushing, and active error_flags aggregation.
+ */
 #pragma once
 
 #include "config.hpp"
@@ -19,6 +23,7 @@ public:
     void store_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us);
 
     size_t flush_pending_storage();
+    uint32_t current_error_flags() const;
 
 private:
     RtcManager&          rtc_;

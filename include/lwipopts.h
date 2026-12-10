@@ -1,3 +1,7 @@
+/**
+ * @file lwipopts.h
+ * @brief lwIP TCP/IP stack configuration enabling NO_SYS threadsafe background mode, DHCP, DNS, UDP (SNTP), and altcp TLS.
+ */
 #ifndef _LWIPOPTS_H
 #define _LWIPOPTS_H
 

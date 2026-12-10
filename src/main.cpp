@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "error_flags.hpp"
 #include "log.hpp"
 #include "logger_service.hpp"
 #include "pulse_counter.hpp"
@@ -27,18 +28,19 @@ int main() {
     }
     if (watchdog_caused_reboot()) {
         watchdog_hw->scratch[1] = watchdog_hw->scratch[1] + 1;
+        logger::error_flags_set(logger::ERR_WDT_REBOOT);
         logger::log_line("BOOT", "Recovered via hardware watchdog reset (count=%lu)",
                          static_cast<unsigned long>(watchdog_hw->scratch[1]));
     }
-    logger::log_line("BOOT", "Lysimeter logger starting (%zu ch, interval=%lu s, debounce=%lu ms)",
-                     logger::NUM_CHANNELS,
-                     static_cast<unsigned long>(logger::DIFF_SECONDS),
-                     static_cast<unsigned long>(logger::DEBOUNCE_MS));
-
     logger::RuntimeConfig config;
     config.init();
-    logger::log_line("CONFIG", "Loaded %s (SSID=%s, URL=%s)",
+    logger::log_line("BOOT", "Lysimeter logger starting (%zu ch, interval=%lu s, debounce=%lu ms)",
+                     logger::NUM_CHANNELS,
+                     static_cast<unsigned long>(config.interval_seconds()),
+                     static_cast<unsigned long>(logger::DEBOUNCE_MS));
+    logger::log_line("CONFIG", "Loaded %s (ID=%s, SSID=%s, URL=%s)",
                      config.is_from_flash() ? "Flash config" : "compiled defaults",
+                     config.device_id(),
                      config.wifi_ssid(),
                      config.push_url());
 
@@ -56,6 +58,7 @@ int main() {
     wifi.init(&config);
 
     logger::pulse_counter_init();
+    logger::pulse_counter_set_interval_seconds(config.interval_seconds());
     multicore_launch_core1(logger::pulse_counter_core1_entry);
 
     watchdog_enable(logger::WATCHDOG_TIMEOUT_MS, 1);

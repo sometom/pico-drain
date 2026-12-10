@@ -18,24 +18,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Build & test from alpine.md inside Alpine Linux 3.21
         run: |
           sed -n '/<!-- ALPINE_CI_BUILD_START -->/,/<!-- ALPINE_CI_BUILD_END -->/p' alpine.md \
             | grep -v '^```' | grep -v '^<!--' > /tmp/alpine-ci-build.sh
           docker run --rm \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
             -v "${{ github.workspace }}:/workspace" \
             -v "/tmp/alpine-ci-build.sh:/tmp/alpine-ci-build.sh:ro" \
             -w /workspace \
             alpine:3.21 \
-            sh -ex /tmp/alpine-ci-build.sh
+            sh -ex -c 'sh -ex /tmp/alpine-ci-build.sh && (cd build && sha256sum drainage_logger.uf2 > drainage_logger.uf2.sha256) && chown -R "${HOST_UID}:${HOST_GID}" build build-test'
 
-      - name: Generate UF2 SHA-256 & release metadata
+      - name: Generate release metadata
         id: release_meta
         shell: bash
         run: |
-          (cd build && sha256sum drainage_logger.uf2 > drainage_logger.uf2.sha256)
           if [[ "${{ github.ref }}" == refs/tags/* ]]; then
             TAG="${{ github.ref_name }}"
             NAME="Firmware ${TAG}"
@@ -49,7 +50,7 @@ jobs:
           echo "name=${NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Upload UF2 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: drainage_logger-pico2_w-uf2
           path: |
@@ -58,7 +59,7 @@ jobs:
 
       - name: Create GitHub Release
         if: github.event_name != 'pull_request'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.release_meta.outputs.tag }}
           name: ${{ steps.release_meta.outputs.name }}

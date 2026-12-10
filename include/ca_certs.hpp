@@ -1,3 +1,7 @@
+/**
+ * @file ca_certs.hpp
+ * @brief Bundled PEM Root CA certificates used by mbedTLS to verify HTTPS server endpoints.
+ */
 #pragma once
 
 namespace logger {

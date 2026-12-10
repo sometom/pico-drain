@@ -1,3 +1,7 @@
+/**
+ * @file api.h
+ * @brief Compile-time network/API defaults, MeasurementRecord payload type, SNTP query, and HTTPS/HTTP upload client declarations.
+ */
 #pragma once
 
 #include "config.hpp"
@@ -41,6 +45,8 @@ struct MeasurementRecord {
 bool api_get_wifi_timestamp(uint64_t& out_epoch);
 bool api_upload_records(const MeasurementRecord* records,
                         size_t count,
+                        const char* device_id,
+                        uint32_t error_flags,
                         const char* push_url,
                         const char* auth_token);
 

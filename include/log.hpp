@@ -1,3 +1,7 @@
+/**
+ * @file log.hpp
+ * @brief Core 0 timestamped USB serial logging utility, log pause toggle, and 16-channel counter formatter.
+ */
 #pragma once
 
 #include "config.hpp"

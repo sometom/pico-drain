@@ -25,11 +25,8 @@
 extern "C" time_t logger_mbedtls_time(time_t* t) {
     struct timespec ts{};
     aon_timer_get_time(&ts);
-    const time_t now = (ts.tv_sec >= static_cast<time_t>(logger::MIN_VALID_EPOCH_SEC))
-                       ? ts.tv_sec
-                       : static_cast<time_t>(logger::MIN_VALID_EPOCH_SEC);
-    if (t) *t = now;
-    return now;
+    if (t) *t = ts.tv_sec;
+    return ts.tv_sec;
 }
 
 namespace logger {
@@ -293,7 +290,7 @@ bool api_get_wifi_timestamp(uint64_t& out_epoch) {
     udp_remove(pcb);
     cyw43_arch_lwip_end();
 
-    if (!wait.done || wait.epoch < MIN_VALID_EPOCH_SEC) {
+    if (!wait.done || wait.epoch == 0) {
         log_line("TIME", "SNTP sync failed (%s)", API_NTP_SERVER_HOST);
         return false;
     }
@@ -304,6 +301,8 @@ bool api_get_wifi_timestamp(uint64_t& out_epoch) {
 
 bool api_upload_records(const MeasurementRecord* records,
                         size_t count,
+                        const char* device_id,
+                        uint32_t error_flags,
                         const char* push_url,
                         const char* auth_token) {
     if (count == 0 || !records) return true;
@@ -314,11 +313,13 @@ bool api_upload_records(const MeasurementRecord* records,
         return false;
     }
 
-    char body[2048];
+    const char* active_id = (device_id && device_id[0] != '\0') ? device_id : API_DEVICE_ID;
+    char body[2176];
     int pos = std::snprintf(
         body, sizeof(body),
-        "{\"device_id\":\"%s\",\"records\":[",
-        API_DEVICE_ID);
+        "{\"device_id\":\"%s\",\"error_flags\":%lu,\"records\":[",
+        active_id,
+        static_cast<unsigned long>(error_flags));
 
     for (size_t r = 0; r < count; ++r) {
         if (pos < 0 || static_cast<size_t>(pos) >= sizeof(body) - 160) return false;
@@ -351,7 +352,7 @@ bool api_upload_records(const MeasurementRecord* records,
         std::snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s\r\n", auth_token);
     }
 
-    char req[2560];
+    char req[2688];
     const int n = std::snprintf(
         req, sizeof(req),
         "POST %s HTTP/1.1\r\n"

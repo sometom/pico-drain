@@ -1,3 +1,7 @@
+/**
+ * @file pulse_counter.hpp
+ * @brief Core 1 1 kHz PIO+DMA 16-channel debounced pulse acquisition, snapshot ring queue, and stuck-switch diagnostics.
+ */
 #pragma once
 
 #include "config.hpp"
@@ -12,11 +16,15 @@ struct IntervalSnapshot {
 };
 
 void pulse_counter_init();
+void pulse_counter_set_interval_seconds(uint32_t interval_sec);
+uint32_t pulse_counter_get_interval_seconds();
 void pulse_counter_core1_entry();
 void pulse_counter_process_samples(const uint32_t* samples, size_t count);
 void pulse_counter_snapshot_and_reset(std::array<uint16_t, NUM_CHANNELS>& out_counters);
 void pulse_counter_peek(std::array<uint16_t, NUM_CHANNELS>& out_counters);
+void pulse_counter_enqueue_snapshot(const IntervalSnapshot& snap);
 bool pulse_counter_pop_snapshot(IntervalSnapshot& out_snapshot);
 uint32_t pulse_counter_core1_heartbeat_ms();
+bool pulse_counter_any_stuck_low();
 
 } // namespace logger

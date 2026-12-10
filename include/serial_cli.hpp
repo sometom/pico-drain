@@ -1,3 +1,7 @@
+/**
+ * @file serial_cli.hpp
+ * @brief Non-blocking Core 0 USB CDC interactive configuration and diagnostics command-line interface.
+ */
 #pragma once
 
 #include "logger_service.hpp"
@@ -29,6 +33,7 @@ public:
 private:
     enum class Mode {
         Command,
+        DeviceId,
         WifiSsid,
         WifiPass,
         ApiUrl,

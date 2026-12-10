@@ -1,3 +1,7 @@
+/**
+ * @file flash_helpers.hpp
+ * @brief Multicore-safe RP2350 Flash erase/program/read-modify-write wrappers and uncached XIP alias read helper.
+ */
 #pragma once
 
 #include "hardware/flash.h"

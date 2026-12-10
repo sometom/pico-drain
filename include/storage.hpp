@@ -1,3 +1,7 @@
+/**
+ * @file storage.hpp
+ * @brief Persistent Structure-of-Arrays (SoA) Flash ring storage for 12,800 timestamped 16-channel measurement records.
+ */
 #pragma once
 
 #include "config.hpp"

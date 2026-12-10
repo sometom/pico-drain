@@ -1,3 +1,7 @@
+/**
+ * @file wifi_manager.hpp
+ * @brief Non-blocking CYW43439 Wi-Fi connection state machine with exponential retry backoff and RSSI/IP reporting.
+ */
 #pragma once
 
 #include <cstdint>

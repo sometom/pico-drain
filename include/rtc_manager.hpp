@@ -1,8 +1,19 @@
+/**
+ * @file rtc_manager.hpp
+ * @brief External DS3231 (I2C0) and internal RP2350 Always-On Timer manager with bus recovery and conditional SNTP sync.
+ */
 #pragma once
 
 #include <cstdint>
 
 namespace logger {
+
+enum class Ds3231Status : uint8_t {
+    Ok          = 0,
+    OsfSet      = 1,
+    Unreachable = 2,
+    Disabled    = 3
+};
 
 class RtcManager {
 public:
@@ -14,9 +25,10 @@ public:
     // Manually sets DS3231 and internal AON timer (used by USB console).
     bool set_manual_epoch(uint64_t epoch) const;
 
-    // Returns DS3231 epoch if valid (!OSF), otherwise internal AON timer epoch.
+    // Returns DS3231 epoch if reachable and !OSF, otherwise internal AON timer epoch.
     uint64_t sample_epoch() const { return read_hw_epoch(); }
 
+    Ds3231Status ds3231_status() const;
     bool read_ds3231_raw(uint64_t& out_epoch, bool& out_osf) const;
     uint64_t read_aon_epoch() const;
 

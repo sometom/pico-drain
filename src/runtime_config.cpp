@@ -1,8 +1,10 @@
 #include "runtime_config.hpp"
 #include "api.h"
 #include "config.hpp"
+#include "error_flags.hpp"
 #include "flash_helpers.hpp"
 
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -11,12 +13,14 @@ namespace logger {
 namespace {
 
 inline constexpr uint32_t CONFIG_MAGIC        = 0x4C595343u; // "LYSC"
-inline constexpr uint32_t CONFIG_VERSION      = 1u;
+inline constexpr uint32_t CONFIG_VERSION      = 2u;
 inline constexpr uint32_t CONFIG_FLASH_OFFSET = PICO_FLASH_SIZE_BYTES - TOTAL_STORAGE_BYTES - CONFIG_STORAGE_BYTES;
 
 struct PersistedConfig {
     uint32_t magic;
     uint32_t version;
+    uint32_t interval_seconds;
+    char     device_id[RuntimeConfig::MAX_DEVICE_ID_LEN + 1];
     char     wifi_ssid[RuntimeConfig::MAX_SSID_LEN + 1];
     char     wifi_password[RuntimeConfig::MAX_PASS_LEN + 1];
     char     push_url[RuntimeConfig::MAX_URL_LEN + 1];
@@ -48,6 +52,17 @@ void copy_cstr(char* dst, size_t dst_cap, const char* src) {
     const size_t copy_len = (n < dst_cap - 1) ? n : (dst_cap - 1);
     std::memcpy(dst, src, copy_len);
     dst[copy_len] = '\0';
+}
+
+bool is_valid_device_id(const char* id) {
+    if (!id || id[0] == '\0') return false;
+    const size_t len = std::strlen(id);
+    if (len > RuntimeConfig::MAX_DEVICE_ID_LEN) return false;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(id[i]);
+        if (ch <= 0x20 || ch >= 0x7F || ch == '"' || ch == '\\') return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -124,6 +139,8 @@ bool parse_url(const char* url, ParsedUrl& out) {
 }
 
 void RuntimeConfig::load_defaults() {
+    interval_seconds_ = DIFF_SECONDS;
+    copy_cstr(device_id_, sizeof(device_id_), API_DEVICE_ID);
     copy_cstr(wifi_ssid_, sizeof(wifi_ssid_), API_WIFI_SSID);
     copy_cstr(wifi_password_, sizeof(wifi_password_), API_WIFI_PASSWORD);
     copy_cstr(push_url_, sizeof(push_url_), API_PUSH_URL);
@@ -139,27 +156,41 @@ void RuntimeConfig::init() {
                 reinterpret_cast<const void*>(flash_read_base() + CONFIG_FLASH_OFFSET),
                 sizeof(PersistedConfig));
 
+    if (stored.magic == 0xFFFFFFFFu) {
+        return;
+    }
+
     if (stored.magic != CONFIG_MAGIC || stored.version != CONFIG_VERSION) {
+        error_flags_set(ERR_CONFIG_CRC);
         return;
     }
 
     const uint32_t expected_crc = compute_crc32(
         reinterpret_cast<const uint8_t*>(&stored),
-        sizeof(PersistedConfig) - sizeof(stored.crc32));
+        offsetof(PersistedConfig, crc32));
     if (stored.crc32 != expected_crc) {
+        error_flags_set(ERR_CONFIG_CRC);
         return;
     }
 
-    stored.wifi_ssid[MAX_SSID_LEN]     = '\0';
-    stored.wifi_password[MAX_PASS_LEN] = '\0';
-    stored.push_url[MAX_URL_LEN]       = '\0';
-    stored.api_token[MAX_TOKEN_LEN]    = '\0';
+    stored.device_id[MAX_DEVICE_ID_LEN] = '\0';
+    stored.wifi_ssid[MAX_SSID_LEN]      = '\0';
+    stored.wifi_password[MAX_PASS_LEN]  = '\0';
+    stored.push_url[MAX_URL_LEN]        = '\0';
+    stored.api_token[MAX_TOKEN_LEN]     = '\0';
 
     ParsedUrl parsed{};
-    if (stored.wifi_ssid[0] == '\0' || !parse_url(stored.push_url, parsed)) {
+    if (!is_valid_device_id(stored.device_id) ||
+        stored.interval_seconds < MIN_INTERVAL_SEC ||
+        stored.interval_seconds > MAX_INTERVAL_SEC ||
+        stored.wifi_ssid[0] == '\0' ||
+        !parse_url(stored.push_url, parsed)) {
+        error_flags_set(ERR_CONFIG_CRC);
         return;
     }
 
+    interval_seconds_ = stored.interval_seconds;
+    copy_cstr(device_id_, sizeof(device_id_), stored.device_id);
     copy_cstr(wifi_ssid_, sizeof(wifi_ssid_), stored.wifi_ssid);
     copy_cstr(wifi_password_, sizeof(wifi_password_), stored.wifi_password);
     copy_cstr(push_url_, sizeof(push_url_), stored.push_url);
@@ -169,15 +200,17 @@ void RuntimeConfig::init() {
 
 bool RuntimeConfig::save_to_flash() {
     PersistedConfig rec{};
-    rec.magic   = CONFIG_MAGIC;
-    rec.version = CONFIG_VERSION;
+    rec.magic            = CONFIG_MAGIC;
+    rec.version          = CONFIG_VERSION;
+    rec.interval_seconds = interval_seconds_;
+    copy_cstr(rec.device_id, sizeof(rec.device_id), device_id_);
     copy_cstr(rec.wifi_ssid, sizeof(rec.wifi_ssid), wifi_ssid_);
     copy_cstr(rec.wifi_password, sizeof(rec.wifi_password), wifi_password_);
     copy_cstr(rec.push_url, sizeof(rec.push_url), push_url_);
     copy_cstr(rec.api_token, sizeof(rec.api_token), api_token_);
     rec.crc32 = compute_crc32(
         reinterpret_cast<const uint8_t*>(&rec),
-        sizeof(PersistedConfig) - sizeof(rec.crc32));
+        offsetof(PersistedConfig, crc32));
 
     uint8_t prog_buf[2U * FLASH_PAGE_SIZE];
     std::memset(prog_buf, 0xFF, sizeof(prog_buf));
@@ -188,6 +221,18 @@ bool RuntimeConfig::save_to_flash() {
 
     from_flash_ = true;
     return true;
+}
+
+bool RuntimeConfig::set_device_id(const char* device_id) {
+    if (!is_valid_device_id(device_id)) return false;
+    copy_cstr(device_id_, sizeof(device_id_), device_id);
+    return save_to_flash();
+}
+
+bool RuntimeConfig::set_interval_seconds(uint32_t interval_sec) {
+    if (interval_sec < MIN_INTERVAL_SEC || interval_sec > MAX_INTERVAL_SEC) return false;
+    interval_seconds_ = interval_sec;
+    return save_to_flash();
 }
 
 bool RuntimeConfig::set_wifi(const char* ssid, const char* password) {

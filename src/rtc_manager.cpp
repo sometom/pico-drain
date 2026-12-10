@@ -1,5 +1,6 @@
 #include "rtc_manager.hpp"
 #include "config.hpp"
+#include "error_flags.hpp"
 #include "log.hpp"
 
 #include "hardware/gpio.h"
@@ -145,23 +146,42 @@ void RtcManager::init() const {
         aon_timer_start(&ts);
     }
 
-    const uint64_t boot_epoch = read_hw_epoch();
-    if (boot_epoch >= MIN_VALID_EPOCH_SEC) {
-        struct timespec ts{static_cast<time_t>(boot_epoch), 0};
+    uint64_t ds_epoch = 0;
+    bool osf = false;
+    if (read_ds3231_raw(ds_epoch, osf) && !osf) {
+        struct timespec ts{static_cast<time_t>(ds_epoch), 0};
         aon_timer_set_time(&ts);
-        log_line("RTC", "Initialized valid epoch=%llu (DS3231=%s)",
-                 static_cast<unsigned long long>(boot_epoch),
-                 USE_EXTERNAL_DS3231_RTC ? "enabled" : "disabled");
+        log_line("RTC", "Initialized AON from DS3231 epoch=%llu",
+                 static_cast<unsigned long long>(ds_epoch));
     } else {
-        log_line("RTC", "No valid epoch at boot (%llu); awaiting network sync",
-                 static_cast<unsigned long long>(boot_epoch));
+        const Ds3231Status st = ds3231_status();
+        if (st == Ds3231Status::OsfSet) {
+            error_flags_set(ERR_DS3231_OSF);
+        } else if (st == Ds3231Status::Unreachable) {
+            error_flags_set(ERR_DS3231_I2C);
+        }
+        log_line("RTC", "DS3231 status=%u at boot; awaiting network sync",
+                 static_cast<unsigned>(st));
     }
+}
+
+Ds3231Status RtcManager::ds3231_status() const {
+#if USE_EXTERNAL_DS3231_RTC
+    uint64_t epoch = 0;
+    bool osf = false;
+    if (!read_ds3231_raw(epoch, osf)) {
+        return Ds3231Status::Unreachable;
+    }
+    return osf ? Ds3231Status::OsfSet : Ds3231Status::Ok;
+#else
+    return Ds3231Status::Disabled;
+#endif
 }
 
 uint64_t RtcManager::read_hw_epoch() const {
     uint64_t ds_epoch = 0;
     bool osf = false;
-    if (read_ds3231_raw(ds_epoch, osf) && !osf && ds_epoch >= MIN_VALID_EPOCH_SEC) {
+    if (read_ds3231_raw(ds_epoch, osf) && !osf) {
         return ds_epoch;
     }
     return read_aon_epoch();
@@ -199,7 +219,7 @@ void RtcManager::write_hw_epoch(uint64_t epoch) const {
 }
 
 bool RtcManager::set_manual_epoch(uint64_t epoch) const {
-    if (epoch < MIN_VALID_EPOCH_SEC) return false;
+    if (epoch == 0) return false;
     write_hw_epoch(epoch);
     log_line("RTC", "Manually set clocks to epoch=%llu",
              static_cast<unsigned long long>(epoch));
@@ -207,21 +227,26 @@ bool RtcManager::set_manual_epoch(uint64_t epoch) const {
 }
 
 void RtcManager::sync_from_network(uint64_t network_epoch) const {
-    if (network_epoch < MIN_VALID_EPOCH_SEC) return;
+    if (network_epoch == 0) return;
 
     bool updated = false;
+    bool large_drift = false;
     const uint64_t aon_epoch = read_aon_epoch();
-    if (aon_epoch < MIN_VALID_EPOCH_SEC || abs_diff_u64(aon_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
+    if (abs_diff_u64(aon_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
         struct timespec ts{static_cast<time_t>(network_epoch), 0};
         aon_timer_set_time(&ts);
         updated = true;
+        large_drift = true;
     }
 
 #if USE_EXTERNAL_DS3231_RTC
     uint64_t ds_epoch = 0;
     bool osf = false;
     const bool ds_ok = ds3231_read_epoch(ds_epoch, osf);
-    if (!ds_ok || osf || ds_epoch < MIN_VALID_EPOCH_SEC || abs_diff_u64(ds_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
+    if (ds_ok && !osf && abs_diff_u64(ds_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
+        large_drift = true;
+    }
+    if (!ds_ok || osf || abs_diff_u64(ds_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
         if (!ds3231_write_epoch(network_epoch)) {
             recover_i2c_bus();
             ds3231_write_epoch(network_epoch);
@@ -229,6 +254,10 @@ void RtcManager::sync_from_network(uint64_t network_epoch) const {
         updated = true;
     }
 #endif
+
+    if (large_drift) {
+        error_flags_set(ERR_RTC_DRIFT_LARGE);
+    }
 
     if (updated) {
         log_line("RTC", "Synced clocks to epoch=%llu",

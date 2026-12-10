@@ -1,23 +1,6 @@
 # Technical Documentation, Architecture & Wiring Guide
 
-## 1. Project Structure
-
-- `include/api.h`: Default Wi-Fi credentials, HTTPS push URL, Bearer token, and SNTP host (overridable over USB serial without recompiling).
-- `include/config.hpp`: Channel GPIO mapping, `DIFF_SECONDS = 360`, `DEBOUNCE_MS = 50`, Flash SoA layout, config sector size, DS3231 pins, and RTC sync threshold.
-- `include/flash_helpers.hpp`: Shared flash-safe erase/program/read-modify-write primitives and uncached XIP alias read helper.
-- `include/log.hpp`: Timestamped Core 0 USB serial logging helper (`log_line`), shared 16-channel formatter, and interactive pause toggle.
-- `include/lwipopts.h` & `include/mbedtls_config.h`: lwIP `altcp_tls` + mbedTLS TLS 1.2 client configuration (`include/ca_certs.hpp` public Root CA bundle).
-- `src/pulse_sampler.pio` & `src/pulse_counter.cpp`: `1 kHz` PIO pin sampler + ping-pong SRAM DMA feeding Core 1's `3 ms` glitch filter, `50 ms` debounce, and `360 s` snapshot queue.
-- `src/runtime_config.cpp` & `src/serial_cli.cpp`: CRC32-protected 4 KB Flash config sector and non-blocking Core 0 USB serial debug/config console.
-- `src/storage.cpp`: Two-array Flash SoA (`uint64_t timestamps[12800]`, `uint16_t counters[12800][16]`) using `XIP_NOCACHE_NOALLOC_BASE` reads and rotating wear-leveling.
-- `src/rtc_manager.cpp`: Coin-cell DS3231 (I2C0 GP4/GP5) with 9-clock bus recovery and RP2350 Always-On Timer fallback (updates hardware clocks from SNTP only when needed).
-- `src/wifi_manager.cpp` & `src/api_client.cpp`: Non-blocking CYW43 Wi-Fi reconnect loop plus lwIP SNTP & single-endpoint HTTPS/TLS 1.2 client.
-- `src/logger_service.cpp` & `src/main.cpp`: Core 0 upload/store orchestrator with hardware watchdog supervision.
-- `tests/`: Host-compilable verification suite (`make test`) using Pico SDK stubs.
-
----
-
-## 2. Hardware Pinout & Wiring
+## 1. Hardware Pinout & Wiring
 
 ### Complete Connection Table
 
@@ -46,40 +29,13 @@
 
 *(Reserved internally by CYW43439 Wi-Fi on Pico 2 W: `GP23`, `GP24`, `GP25`, `GP29` — do not connect.)*
 
-### Physical Header Diagram (Top View, USB Port Up)
-
-```text
-                      ┌───────[ USB ]───────┐
-        (UART0 TX) GP0│ 1  o           o 40 │VBUS (5V USB)
-        (UART0 RX) GP1│ 2  o           o 39 │VSYS (Ext 1.8-5.5V Power)
-                   GND│ 3  o           o 38 │GND
-         [Ch 0]    GP2│ 4  o           o 37 │3V3_EN
-         [Ch 1]    GP3│ 5  o           o 36 │3V3(OUT) ──▶ DS3231 VCC
-    [DS3231 SDA]   GP4│ 6  o           o 35 │ADC_VREF
-    [DS3231 SCL]   GP5│ 7  o           o 34 │GP28 (Free)
-                   GND│ 8  o           o 33 │AGND
-         [Ch 2]    GP6│ 9  o           o 32 │GP27 (Free)
-         [Ch 3]    GP7│10  o           o 31 │GP26 (Free)
-         [Ch 4]    GP8│11  o           o 30 │RUN
-         [Ch 5]    GP9│12  o           o 29 │GP22 (Free)
-                   GND│13  o           o 28 │GND
-         [Ch 6]   GP10│14  o           o 27 │GP21 (Free)
-         [Ch 7]   GP11│15  o           o 26 │GP20 (Free)
-         [Ch 8]   GP12│16  o           o 25 │GP19    [Ch 15]
-         [Ch 9]   GP13│17  o           o 24 │GP18    [Ch 14]
-                   GND│18  o           o 23 │GND
-         [Ch 10]  GP14│19  o           o 22 │GP17    [Ch 13]
-         [Ch 11]  GP15│20  o           o 21 │GP16    [Ch 12]
-                      └─────────────────────┘
-```
-
 ### Field Wiring & Coin-Cell Notes
 - **Tipping-Bucket Gauges**: Connect each dry-contact reed switch between its `GPx` pin and any `GND` pin (internal pull-ups enabled; tip pulls line LOW). For cable runs `> 5 m`, use twisted pair (`GPx` + `GND`) with an external `4.7–10 kΩ` pull-up to `3V3(OUT)` and a `100 nF` capacitor from `GPx` to `GND` at the header.
 - **DS3231 RTC (`VCC -> Pin 36`, `GND -> Pin 38`, `SDA -> Pin 6`, `SCL -> Pin 7`)**: On inexpensive `ZS-042` DS3231 boards using a non-rechargeable `CR2032` coin cell, desolder the onboard charging diode or `200 Ω` resistor next to `VCC` so `3.3 V` does not charge the cell.
 
 ---
 
-## 3. Architecture & Design Rationale
+## 2. Architecture & Design Rationale
 
 1. **Dual-Core Partitioning**
    - *How*: Core 1 executes pulse sampling, `50 ms` debouncing, and `360 s` counter snapshots; Core 0 runs Wi-Fi, SNTP/HTTP uploads, Flash writes, DS3231 I2C, and the watchdog.
@@ -98,61 +54,65 @@
    - *Why*: Scanning 12,800 Flash records via `XIP_BASE` would evict hot `lwIP`/Wi-Fi code from the `16 KB` XIP cache and risk stale cache reads after writes. Placing only hot acquisition paths in SRAM preserves SRAM compared to a full `copy_to_ram` binary while staying immune to XIP Flash-erase pauses.
 
 5. **Minimal Two-Array Flash Storage & Dedicated Config Sector**
-   - *How*: Reserves `500 KB` (`125` sectors of `4 KB`) at the top of 4 MB Flash as two separate Structure-of-Arrays: `uint64_t timestamps[12800]` (`25` sectors) and `uint16_t counters[12800][16]` (`100` sectors), plus `1` isolated `4 KB` sector directly below it (`CRC32`-protected) for runtime Wi-Fi SSID/password and push URL/token. `counters` are written before `timestamps`; uploaded records are marked `0ULL`; `tail_idx_` rotates forward across all 25 chunks.
-   - *Why*: Eliminates filesystem/JSON overhead (`40 B/record` ≈ `53 days` offline at 6-minute intervals), prevents re-uploading cleared entries, equalizes sector wear, and allows updating Wi-Fi or server settings via USB without wiping stored readings or recompiling.
+   - *How*: Reserves `500 KB` (`125` sectors of `4 KB`) at the top of 4 MB Flash as two separate Structure-of-Arrays: `uint64_t timestamps[12800]` (`25` sectors) and `uint16_t counters[12800][16]` (`100` sectors), plus `1` isolated `4 KB` sector directly below it (`CRC32`-protected) for runtime `device_id`, `interval_seconds` (`360 s` default), Wi-Fi SSID/password, and push URL/token. `counters` are written before `timestamps`; uploaded records are marked `0ULL`; `tail_idx_` rotates forward across all 25 chunks.
+   - *Why*: Eliminates filesystem/JSON overhead (`40 B/record` ≈ `53 days` offline at 6-minute intervals), prevents re-uploading cleared entries, equalizes sector wear, and allows configuring multiple field boards via USB without wiping stored readings or recompiling.
 
-6. **DS3231 Coin-Cell RTC & AON Fallback**
-   - *How*: Boot runs a 9-clock I2C0 SCL recovery pulse (unsticking SDA after brownouts) and checks the DS3231 Oscillator Stop Flag (`OSF`), falling back to RP2350's Always-On Timer if absent or invalid. When SNTP returns network time, DS3231 and AON are updated only if `OSF` is set or their current time differs by more than `2 s` (`RTC_SYNC_THRESHOLD_SEC`).
-   - *Why*: RP2350's internal timer loses wall-clock time on total power loss while DS3231 survives battery swaps; skipping redundant writes avoids needless I2C traffic every 6-minute upload, and clock-health anomaly checks are handled server-side.
+6. **3-Tier Timekeeping (SNTP Primary + DS3231 + AON Fallback)**
+   - *How*: Online uploads sample DS3231 hardware state (`OSF` or I2C unreachable -> `ERR_DS3231_OSF` / `ERR_DS3231_I2C`) **before** querying internet SNTP (`pool.ntp.org`), then update DS3231 + internal AON only if `OSF` is set or drift exceeds `30 s` (`RTC_SYNC_THRESHOLD_SEC`, setting `ERR_RTC_DRIFT_LARGE`); if SNTP fails, `ERR_SNTP_FAILED` is latched and the local clock (`DS3231` if reachable and `!OSF`, else `AON`) is used unconditionally. Boot runs a 9-clock I2C0 SCL recovery pulse and seeds AON from DS3231 whenever I2C succeeds and `!OSF`; raw AON time is passed directly to mbedTLS.
+   - *Why*: RP2350's internal timer loses wall-clock time on total power loss while DS3231 survives battery swaps; skipping redundant writes avoids needless I2C traffic every 6-minute upload, and latching `ERR_DS3231_OSF` before SNTP clears `OSF` ensures dead coin-cell alerts reach the server.
 
-7. **Watchdog & Batched HTTPS Cloud Recovery**
-   - *How*: An `8 s` hardware watchdog resets the Pico if Core 0 hangs or Core 1's heartbeat stalls (`> 4 s`), tracking reset counts in `watchdog_hw->scratch[1]`. Live and offline records post in batches (`API_BATCH_SIZE = 16`) over TLS 1.2 (`lwIP altcp_tls` + `mbedTLS`) and are cleared from Flash only on `HTTP 2xx`.
-   - *Why*: Field Wi-Fi/TLS lockups self-heal unattended, batching cuts TLS handshake overhead by 16x during outage recovery, and a single uniform endpoint keeps the firmware server-agnostic.
+7. **Watchdog, General Alert Bitmap & Batched HTTPS Recovery**
+   - *How*: An `8 s` hardware watchdog resets the Pico if Core 0 hangs or Core 1's heartbeat stalls (`> 4 s`), tracking reset counts in `watchdog_hw->scratch[1]` and setting `ERR_WDT_REBOOT`. Faults across boot, Core 1, and networking latch into `error_flags` (`uint32_t`) and clear after `HTTP 2xx`, while live faults (`ERR_DS3231_I2C`, active `ERR_SWITCH_STUCK_LOW`) re-assert automatically until repaired. Live and offline records post in batches (`API_BATCH_SIZE = 16`) over TLS 1.2 (`lwIP altcp_tls` + `mbedTLS`) and are erased from Flash only on `HTTP 2xx`.
+   - *Why*: Field Wi-Fi/TLS lockups self-heal unattended, batching cuts TLS handshake overhead by 16x during outage recovery, and `error_flags` gives remote operators exact field-repair diagnostics.
 
 ---
 
-## 4. Server API Contract (Single Server-Agnostic Endpoint)
+## 3. Server API Contract (Single Server-Agnostic Endpoint)
 
 All uploads are sent as an HTTP/1.1 `POST` over TLS 1.2 (HTTPS, or HTTP if `http://` is explicitly configured) to the configured **Push URL** with `Content-Type: application/json` and `Authorization: Bearer <API_AUTH_TOKEN>` (if a token is configured):
 
 ```json
 {
   "device_id": "lysimeter-pico2w-01",
+  "error_flags": 17,
   "records": [
     {"timestamp": 1733501000, "counters": [0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
     {"timestamp": 1733501360, "counters": [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}
   ]
 }
 ```
+- **Alert Bitmap (`error_flags`)**: Unsigned 32-bit integer bitmask (`0` = healthy). Transient faults remain latched across failed uploads until an `HTTP 2xx` response confirms delivery; live ongoing conditions (`ERR_DS3231_I2C`, active `ERR_SWITCH_STUCK_LOW`) re-assert automatically on the next interval if still broken:
+
+  | Bit | Value | Constant | Trigger Condition & Field Action |
+  | --- | --- | --- | --- |
+  | `0` | `1` | `ERR_DS3231_OSF` | DS3231 `OSF=1` sampled before SNTP clears it — replace CR2032 coin cell |
+  | `1` | `2` | `ERR_DS3231_I2C` | DS3231 unreachable on I2C0 — inspect `GP4`/`GP5` wiring or RTC module |
+  | `2` | `4` | `ERR_SNTP_FAILED` | Wi-Fi online, SNTP (UDP `123`) failed — check firewall / NTP reachability |
+  | `3` | `8` | `ERR_RTC_DRIFT_LARGE` | SNTP corrected local clock by `> 30 s` — inspect RTC battery / crystal |
+  | `4` | `16` | `ERR_WDT_REBOOT` | Unexpected hardware watchdog reset recovered — inspect power stability or hangs |
+  | `5` | `32` | `ERR_CONFIG_CRC` | Saved Flash config failed CRC32 / validation and reverted to defaults — reconfigure over USB |
+  | `6` | `64` | `ERR_QUEUE_OVERFLOW` | Core 1 16-slot RAM snapshot queue overflowed and merged intervals — inspect Core 0 stall |
+  | `7` | `128` | `ERR_CHANNEL_SATURATED` | Rapid toggling (`HIGH <-> LOW`) hit the `65535` uint16 interval cap — check chatter/noise |
+  | `8` | `256` | `ERR_SWITCH_STUCK_LOW` | Pin held continuously `LOW >= 10 s` (cannot re-arm; reads `0`) — inspect jammed bucket or GND short |
+
 - **Live uploads** send `1` record in `"records"`; **backlog recovery** sends up to `API_BATCH_SIZE = 16` records per request.
 - **Expected response**: Any HTTP `2xx` status (`200`/`201`/`202`/`204`). Non-`2xx` falls back to Flash storage. Deduplication on `(device_id, timestamp)` is handled server-side.
 - **Network Time**: Synced via SNTP (UDP port `123` to `API_NTP_SERVER_HOST`, `pool.ntp.org`).
+- **Server Responsibility for Timestamp Validity**:
+  Validating whether a record's `timestamp` is plausible belongs to the **server**, not the microcontroller. The Pico always preserves physical drainage counts even when clocks are unseeded, because discarding intervals in firmware permanently loses field data.
+  - *Example*: Suppose a remote Pico suffers a power brownout with a dead DS3231 coin cell (`OSF = 1`) and comes back up on a local LAN where public SNTP (UDP `123`) is temporarily blocked. The board cannot tell whether `1970-01-01 + 360 s` is usable, so it still records counts and uploads `{"timestamp": 360, ...}` alongside `"error_flags": 5` (`ERR_DS3231_OSF | ERR_SNTP_FAILED`). On the server, comparing `timestamp` against arrival UTC time (`< 2024-01-01` or large skew) immediately flags those rows as unsynced, preserves the drainage tip counts for manual/relative re-anchoring (knowing the `360 s` reporting interval), and raises coin-cell + SNTP alerts from `"error_flags": 5`—whereas dropping those records on the Pico would silently erase drainage measurements. *(Note: if the unseeded clock is still at `1970` and SNTP fails, `https://` TLS certificate-date validation fails closed and holds the batch in Flash until SNTP or manual `rtc set` restores real time; plain `http://` uploads `1970` immediately.)*
 
 ---
 
-## 5. Build, Test, Flash & USB Serial Console
+## 4. USB Serial Console & Local Debug Server
 
-1. **Run host unit & integration tests** (no Pico hardware required):
+1. **USB Serial Console**:
+   Connect over USB at `115200` baud (non-blocking on Core 0, so unattended boots never pause waiting for a host terminal). Type `help` (or `help <topic>`) to view all available commands, options, and usage examples.
+2. **Local Python Debug Server**:
+   Start the server (all flags are optional):
    ```bash
-   make test
+   python3 server/debug_server.py
+   # Optional flags: --host <ip> --port <port> --db <sqlite_path> --token <bearer_token>
+   python3 server/debug_server.py --host 0.0.0.0 --port 8080 --db server/debug_data.sqlite --token my-secret
    ```
-2. *(Optional)* **Edit `include/api.h`** if you want custom compile-time defaults (otherwise you can configure Wi-Fi, Push URL, and Token over USB serial after flashing).
-3. **Build the Pico 2 W `.uf2`** (requires `pico-sdk` 2.1.1+, `picotool`, `cmake`, `ninja`, and `gcc-arm-none-eabi`; see `alpine.md` for Alpine Linux setup):
-   ```bash
-   export PICO_SDK_PATH=/path/to/pico-sdk
-   make
-   ```
-4. **Flash**: Hold **BOOTSEL**, connect the Pico 2 W over USB, and copy `build/drainage_logger.uf2` to the `RP2350` mass-storage drive (or run `make flash`).
-5. **USB Serial Console & Diagnostics (`115200` baud)**:
-   Plug the Pico 2 W into a laptop via USB and open a serial terminal (`screen /dev/ttyACM0 115200` on Linux, `screen /dev/tty.usbmodem* 115200` on macOS, or PuTTY on Windows). Serial polling runs non-blocking on Core 0 only and never pauses unattended outdoor boot. Type `help` (or `help <topic>` for `wifi`, `api`, `data`, `rtc`, `push`, `logs`) for options, descriptions, and usage examples:
-   - `wifi set` / `api set` / `config` / `config clear`: Set Wi-Fi SSID/password and HTTPS Push URL/Bearer token into Flash without recompiling (passwords and tokens are masked on display).
-   - `wifi state` / `wifi reconnect`: Inspect live CYW43 link state, IPv4 address, RSSI, and retry backoff, or force a reconnect.
-   - `status`: Show uptime, Wi-Fi state, pending Flash count, Core 1 heartbeat age, watchdog resets, and live current-interval 16-channel counts.
-   - `data [n]` / `data clear CONFIRM`: Inspect queued Flash records or clear workbench test data.
-   - `rtc` / `rtc sync` / `rtc set <epoch>`: Inspect DS3231 (`OSF` flag) and internal AON timer, sync from SNTP if needed, or set the clock manually.
-   - `push` / `push backlog`: Snapshot counters now and upload immediately, or drain queued Flash records.
-   - `logs on|off`: Toggle background log lines while typing commands.
-6. **CI & GitHub Releases (`.github/workflows/release.yml`)**:
-   - Every push to `main`/`master` and every manual workflow run runs `make test`, builds `drainage_logger.uf2`, computes `drainage_logger.uf2.sha256`, and publishes a new tagged GitHub Release (`build-YYYYMMDD.<run>-<sha>`) with both files attached (pull requests upload workflow artifacts only).
-   - Pushing a `v*` tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`) publishes a GitHub Release using that exact version tag.
-
+   Open `http://localhost:8080/` in your browser, enter the detected LAN API URL shown in the Web UI into your Pico over USB serial, and monitor live 16-channel counts, decoded `error_flags` alerts, simulated test scenarios, and CSV exports.

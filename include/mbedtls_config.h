@@ -1,3 +1,7 @@
+/**
+ * @file mbedtls_config.h
+ * @brief mbedTLS TLS 1.2 client configuration, cipher suites, and hardware entropy/time hook for Pico 2 W HTTPS.
+ */
 #ifndef MBEDTLS_CONFIG_H
 #define MBEDTLS_CONFIG_H
 

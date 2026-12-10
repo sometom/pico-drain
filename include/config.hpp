@@ -1,3 +1,7 @@
+/**
+ * @file config.hpp
+ * @brief Hardware GPIO channel mapping, timing/debounce thresholds, Flash SoA geometry, DS3231 pins, and Wi-Fi backoff constants.
+ */
 #pragma once
 
 #include <array>
@@ -12,6 +16,7 @@ inline constexpr uint32_t DIFF_SECONDS        = 360; // 6-minute reporting inter
 inline constexpr uint32_t DEBOUNCE_MS         = 50;  // 50 ms per-channel debounce window
 inline constexpr uint32_t PIO_SAMPLE_HZ       = 1000; // 1 kHz hardware pin sampling (1 ms/sample)
 inline constexpr uint8_t  GLITCH_FILTER_MS    = 3;    // Require 3 consecutive ms LOW to reject EMI spikes
+inline constexpr uint16_t SWITCH_STUCK_LOW_MS = 10000; // Flag reed switch held continuously LOW >= 10 s
 inline constexpr size_t   DMA_BUF_SAMPLES     = 256;  // 256 ms per ping-pong SRAM buffer
 
 // Leaves GP0/GP1 (UART0), GP4/GP5 (I2C0 DS3231), GP23/24/25/29 (CYW43) free
@@ -42,8 +47,7 @@ inline constexpr uint8_t  DS3231_I2C_SDA_PIN         = 4;
 inline constexpr uint8_t  DS3231_I2C_SCL_PIN         = 5;
 inline constexpr uint8_t  DS3231_I2C_ADDR            = 0x68;
 
-inline constexpr uint64_t MIN_VALID_EPOCH_SEC        = 1704067200ULL; // 2024-01-01T00:00:00Z
-inline constexpr uint64_t RTC_SYNC_THRESHOLD_SEC     = 2ULL;          // Only write DS3231/AON when SNTP differs > 2s
+inline constexpr uint64_t RTC_SYNC_THRESHOLD_SEC     = 30ULL;         // Only write DS3231/AON when SNTP differs > 30s
 
 // Wi-Fi Backoff
 inline constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS    = 15000;

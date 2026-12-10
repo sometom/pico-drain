@@ -9,3 +9,6 @@ cmake-build-*/
 *.map
 *.o
 .DS_Store
+server/debug_data.sqlite
+__pycache__/
+*.pyc

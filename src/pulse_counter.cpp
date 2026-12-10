@@ -1,4 +1,5 @@
 #include "pulse_counter.hpp"
+#include "error_flags.hpp"
 
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
@@ -23,6 +24,7 @@ spin_lock_t* g_queue_lock   = nullptr;
 uint16_t g_counters[NUM_CHANNELS]             = {0};
 uint8_t  g_low_streak[NUM_CHANNELS]           = {0};
 uint8_t  g_high_streak[NUM_CHANNELS]          = {0};
+uint16_t g_continuous_low_ms[NUM_CHANNELS]    = {0};
 bool     g_armed[NUM_CHANNELS]                = {false};
 uint64_t g_last_accepted_tick[NUM_CHANNELS]   = {0};
 uint64_t g_sample_tick_ms                     = 0;
@@ -34,6 +36,8 @@ int g_dma_ch_b = -1;
 
 std::atomic<uint8_t>  g_ready_mask{0}; // bit 0 = buf A ready, bit 1 = buf B ready
 std::atomic<uint32_t> g_core1_last_beat_ms{0};
+std::atomic<uint32_t> g_interval_seconds{DIFF_SECONDS};
+std::atomic<uint32_t> g_interval_gen{0};
 
 IntervalSnapshot g_queue[SNAPSHOT_QUEUE_CAPACITY];
 size_t g_q_head  = 0;
@@ -52,22 +56,6 @@ void __not_in_flash_func(dma_irq1_handler)() {
         dma_channel_set_write_addr(g_dma_ch_b, g_dma_buf_b, false);
         g_ready_mask.fetch_or(0x02, std::memory_order_release);
     }
-}
-
-void push_snapshot_locked(const IntervalSnapshot& snap) {
-    const uint32_t saved_irq = spin_lock_blocking(g_queue_lock);
-    if (g_q_count < SNAPSHOT_QUEUE_CAPACITY) {
-        g_queue[g_q_tail] = snap;
-        g_q_tail = (g_q_tail + 1) % SNAPSHOT_QUEUE_CAPACITY;
-        ++g_q_count;
-    } else {
-        const size_t newest = (g_q_tail + SNAPSHOT_QUEUE_CAPACITY - 1) % SNAPSHOT_QUEUE_CAPACITY;
-        for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
-            const uint32_t sum = static_cast<uint32_t>(g_queue[newest].counters[ch]) + snap.counters[ch];
-            g_queue[newest].counters[ch] = (sum > UINT16_MAX) ? UINT16_MAX : static_cast<uint16_t>(sum);
-        }
-    }
-    spin_unlock(g_queue_lock, saved_irq);
 }
 
 void init_pio_and_dma() {
@@ -123,6 +111,7 @@ void pulse_counter_init() {
         g_counters[ch]           = 0;
         g_low_streak[ch]         = 0;
         g_high_streak[ch]        = GLITCH_FILTER_MS;
+        g_continuous_low_ms[ch]  = 0;
         g_armed[ch]              = true;
         g_last_accepted_tick[ch] = 0;
 
@@ -148,11 +137,22 @@ void __not_in_flash_func(pulse_counter_process_samples)(const uint32_t* samples,
                 if (g_low_streak[ch] < GLITCH_FILTER_MS) {
                     ++g_low_streak[ch];
                 }
+                if (g_continuous_low_ms[ch] < SWITCH_STUCK_LOW_MS) {
+                    ++g_continuous_low_ms[ch];
+                    if (g_continuous_low_ms[ch] >= SWITCH_STUCK_LOW_MS) {
+                        error_flags_set(ERR_SWITCH_STUCK_LOW);
+                    }
+                }
                 if (g_armed[ch] && g_low_streak[ch] >= GLITCH_FILTER_MS) {
                     if (g_last_accepted_tick[ch] == 0 ||
                         (g_sample_tick_ms - g_last_accepted_tick[ch]) >= DEBOUNCE_MS) {
                         if (g_counters[ch] < UINT16_MAX) {
                             ++g_counters[ch];
+                            if (g_counters[ch] == UINT16_MAX) {
+                                error_flags_set(ERR_CHANNEL_SATURATED);
+                            }
+                        } else {
+                            error_flags_set(ERR_CHANNEL_SATURATED);
                         }
                         g_last_accepted_tick[ch] = g_sample_tick_ms;
                         g_armed[ch] = false;
@@ -165,6 +165,7 @@ void __not_in_flash_func(pulse_counter_process_samples)(const uint32_t* samples,
                 }
                 if (g_high_streak[ch] >= GLITCH_FILTER_MS) {
                     g_armed[ch] = true;
+                    g_continuous_low_ms[ch] = 0;
                 }
             }
         }
@@ -190,6 +191,28 @@ void pulse_counter_peek(std::array<uint16_t, NUM_CHANNELS>& out_counters) {
     spin_unlock(g_counter_lock, saved_irq);
 }
 
+void pulse_counter_enqueue_snapshot(const IntervalSnapshot& snap) {
+    const uint32_t saved_irq = spin_lock_blocking(g_queue_lock);
+    if (g_q_count < SNAPSHOT_QUEUE_CAPACITY) {
+        g_queue[g_q_tail] = snap;
+        g_q_tail = (g_q_tail + 1) % SNAPSHOT_QUEUE_CAPACITY;
+        ++g_q_count;
+    } else {
+        error_flags_set(ERR_QUEUE_OVERFLOW);
+        const size_t newest = (g_q_tail + SNAPSHOT_QUEUE_CAPACITY - 1) % SNAPSHOT_QUEUE_CAPACITY;
+        for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
+            const uint32_t sum = static_cast<uint32_t>(g_queue[newest].counters[ch]) + snap.counters[ch];
+            if (sum >= UINT16_MAX) {
+                g_queue[newest].counters[ch] = UINT16_MAX;
+                error_flags_set(ERR_CHANNEL_SATURATED);
+            } else {
+                g_queue[newest].counters[ch] = static_cast<uint16_t>(sum);
+            }
+        }
+    }
+    spin_unlock(g_queue_lock, saved_irq);
+}
+
 bool pulse_counter_pop_snapshot(IntervalSnapshot& out_snapshot) {
     const uint32_t saved_irq = spin_lock_blocking(g_queue_lock);
     if (g_q_count == 0) {
@@ -207,15 +230,47 @@ uint32_t pulse_counter_core1_heartbeat_ms() {
     return g_core1_last_beat_ms.load(std::memory_order_acquire);
 }
 
+bool pulse_counter_any_stuck_low() {
+    if (!g_counter_lock) return false;
+    const uint32_t saved_irq = spin_lock_blocking(g_counter_lock);
+    bool stuck = false;
+    for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
+        if (g_continuous_low_ms[ch] >= SWITCH_STUCK_LOW_MS) {
+            stuck = true;
+            break;
+        }
+    }
+    spin_unlock(g_counter_lock, saved_irq);
+    return stuck;
+}
+
+void pulse_counter_set_interval_seconds(uint32_t interval_sec) {
+    if (interval_sec == 0) interval_sec = DIFF_SECONDS;
+    g_interval_seconds.store(interval_sec, std::memory_order_release);
+    g_interval_gen.fetch_add(1, std::memory_order_acq_rel);
+}
+
+uint32_t pulse_counter_get_interval_seconds() {
+    return g_interval_seconds.load(std::memory_order_acquire);
+}
+
 void __not_in_flash_func(pulse_counter_core1_entry)() {
     flash_safe_execute_core_init();
     init_pio_and_dma();
 
-    const uint64_t interval_us = static_cast<uint64_t>(DIFF_SECONDS) * 1000000ULL;
+    uint32_t local_gen = g_interval_gen.load(std::memory_order_acquire);
+    uint64_t interval_us = static_cast<uint64_t>(g_interval_seconds.load(std::memory_order_acquire)) * 1000000ULL;
     uint64_t next_capture_us = time_us_64() + interval_us;
 
     while (true) {
         g_core1_last_beat_ms.store(to_ms_since_boot(get_absolute_time()), std::memory_order_release);
+
+        const uint32_t cur_gen = g_interval_gen.load(std::memory_order_acquire);
+        if (cur_gen != local_gen) {
+            local_gen = cur_gen;
+            interval_us = static_cast<uint64_t>(g_interval_seconds.load(std::memory_order_acquire)) * 1000000ULL;
+            next_capture_us = time_us_64() + interval_us;
+        }
 
         const uint8_t ready = g_ready_mask.exchange(0, std::memory_order_acq_rel);
         if (ready & 0x01) {
@@ -230,7 +285,7 @@ void __not_in_flash_func(pulse_counter_core1_entry)() {
             IntervalSnapshot snap{};
             pulse_counter_snapshot_and_reset(snap.counters);
             snap.capture_uptime_us = now_us;
-            push_snapshot_locked(snap);
+            pulse_counter_enqueue_snapshot(snap);
 
             next_capture_us += interval_us;
             if (next_capture_us <= now_us) {

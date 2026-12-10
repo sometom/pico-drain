@@ -1,6 +1,7 @@
 #include "serial_cli.hpp"
 #include "api.h"
 #include "config.hpp"
+#include "error_flags.hpp"
 #include "log.hpp"
 #include "pulse_counter.hpp"
 
@@ -11,6 +12,7 @@
 
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -105,6 +107,23 @@ void SerialCli::poll() {
 }
 
 void SerialCli::handle_line(char* raw_line) {
+    if (mode_ == Mode::DeviceId) {
+        char* id = trim_ws(raw_line);
+        if (id[0] == '\0' || std::strcmp(id, ".cancel") == 0) {
+            std::printf("Device ID setup cancelled.\n");
+            exit_prompt();
+            return;
+        }
+        if (config_.set_device_id(id)) {
+            std::printf("Saved Device ID '%s' to Flash.\n", config_.device_id());
+        } else {
+            std::printf("Error: Invalid Device ID (1..%zu non-space printable chars, no quotes).\n",
+                        RuntimeConfig::MAX_DEVICE_ID_LEN);
+        }
+        exit_prompt();
+        return;
+    }
+
     if (mode_ == Mode::WifiSsid) {
         char* ssid = trim_ws(raw_line);
         if (ssid[0] == '\0' || std::strcmp(ssid, ".cancel") == 0) {
@@ -186,8 +205,40 @@ void SerialCli::handle_line(char* raw_line) {
         print_config();
     } else if (std::strcmp(cmd, "config clear") == 0) {
         config_.clear_to_defaults();
+        pulse_counter_set_interval_seconds(config_.interval_seconds());
         std::printf("Runtime config cleared; reverted to compiled defaults.\n");
         wifi_.request_reconnect();
+    } else if (std::strcmp(cmd, "device set") == 0) {
+        enter_prompt(Mode::DeviceId, "Enter Device ID (.cancel to abort): ");
+    } else if (std::strncmp(cmd, "device set ", 11) == 0) {
+        char* id = trim_ws(cmd + 11);
+        if (config_.set_device_id(id)) {
+            std::printf("Saved Device ID '%s' to Flash.\n", config_.device_id());
+        } else {
+            std::printf("Error: Invalid Device ID (1..%zu non-space printable chars, no quotes).\n",
+                        RuntimeConfig::MAX_DEVICE_ID_LEN);
+        }
+    } else if (std::strcmp(cmd, "interval set") == 0) {
+        std::printf("Error: Interval must be %lu..%lu seconds (e.g. 'interval set 360').\n",
+                    static_cast<unsigned long>(RuntimeConfig::MIN_INTERVAL_SEC),
+                    static_cast<unsigned long>(RuntimeConfig::MAX_INTERVAL_SEC));
+    } else if (std::strncmp(cmd, "interval set ", 13) == 0) {
+        const char* arg = trim_ws(cmd + 13);
+        char* endptr = nullptr;
+        errno = 0;
+        const unsigned long val = std::strtoul(arg, &endptr, 10);
+        if (arg[0] == '\0' || errno == ERANGE || !endptr || *endptr != '\0' ||
+            val < RuntimeConfig::MIN_INTERVAL_SEC || val > RuntimeConfig::MAX_INTERVAL_SEC) {
+            std::printf("Error: Interval must be %lu..%lu seconds (e.g. 'interval set 360').\n",
+                        static_cast<unsigned long>(RuntimeConfig::MIN_INTERVAL_SEC),
+                        static_cast<unsigned long>(RuntimeConfig::MAX_INTERVAL_SEC));
+        } else if (config_.set_interval_seconds(static_cast<uint32_t>(val))) {
+            pulse_counter_set_interval_seconds(config_.interval_seconds());
+            std::printf("Saved interval %lu s to Flash and updated Core 1 timer.\n",
+                        static_cast<unsigned long>(config_.interval_seconds()));
+        } else {
+            std::printf("Error: Failed to save interval.\n");
+        }
     } else if (std::strcmp(cmd, "wifi reconnect") == 0) {
         wifi_.request_reconnect();
         std::printf("Wi-Fi reconnect triggered.\n");
@@ -240,8 +291,15 @@ void SerialCli::handle_line(char* raw_line) {
     } else if (std::strcmp(cmd, "data clear") == 0) {
         std::printf("Confirmation required. Run: data clear CONFIRM\n");
     } else if (std::strncmp(cmd, "data ", 5) == 0) {
-        const long n = std::strtol(cmd + 5, nullptr, 10);
-        print_data((n > 0 && n <= 32) ? static_cast<size_t>(n) : 10);
+        const char* arg = trim_ws(cmd + 5);
+        char* endptr = nullptr;
+        errno = 0;
+        const long n = std::strtol(arg, &endptr, 10);
+        if (arg[0] == '\0' || errno == ERANGE || !endptr || *endptr != '\0' || n < 1 || n > 32) {
+            std::printf("Error: Usage 'data [1..32]' or 'data clear CONFIRM'.\n");
+        } else {
+            print_data(static_cast<size_t>(n));
+        }
     } else if (std::strcmp(cmd, "rtc") == 0) {
         print_rtc();
     } else if (std::strcmp(cmd, "rtc sync") == 0) {
@@ -257,14 +315,25 @@ void SerialCli::handle_line(char* raw_line) {
                 std::printf("SNTP sync failed.\n");
             }
         }
+    } else if (std::strcmp(cmd, "rtc set") == 0) {
+        std::printf("Error: Usage 'rtc set <epoch>' (Unix UTC seconds > 0).\n");
     } else if (std::strncmp(cmd, "rtc set ", 8) == 0) {
-        const uint64_t epoch = std::strtoull(cmd + 8, nullptr, 10);
-        if (rtc_.set_manual_epoch(epoch)) {
-            std::printf("DS3231 & AON manually set to epoch=%llu.\n",
-                        static_cast<unsigned long long>(epoch));
+        const char* arg = trim_ws(cmd + 8);
+        bool digits_only = (arg[0] != '\0');
+        for (const char* p = arg; *p; ++p) {
+            if (!std::isdigit(static_cast<unsigned char>(*p))) {
+                digits_only = false;
+                break;
+            }
+        }
+        char* endptr = nullptr;
+        errno = 0;
+        const unsigned long long epoch = digits_only ? std::strtoull(arg, &endptr, 10) : 0ULL;
+        if (!digits_only || errno == ERANGE || !endptr || *endptr != '\0' ||
+            !rtc_.set_manual_epoch(static_cast<uint64_t>(epoch))) {
+            std::printf("Error: Epoch must be a positive integer > 0 (e.g. 'rtc set 1733501000').\n");
         } else {
-            std::printf("Error: Epoch must be >= %llu.\n",
-                        static_cast<unsigned long long>(MIN_VALID_EPOCH_SEC));
+            std::printf("DS3231 & AON manually set to epoch=%llu.\n", epoch);
         }
     } else if (std::strcmp(cmd, "push") == 0) {
         std::array<uint16_t, NUM_CHANNELS> snap{};
@@ -273,12 +342,18 @@ void SerialCli::handle_line(char* raw_line) {
         char counts_buf[96];
         std::printf("Manual snapshot: Ch[0..15]=%s\n",
                     format_counters(snap, counts_buf, sizeof(counts_buf)));
+        const uint32_t pending_before = storage_.pending_count();
         if (wifi_.is_connected()) {
             const bool ok = service_.upload_data(snap, now_us);
-            std::printf("Manual push result: %s\n", ok ? "UPLOADED (2xx)" : "FAILED (saved to Flash)");
+            const bool saved = (storage_.pending_count() > pending_before);
+            std::printf("Manual push result: %s\n",
+                        ok ? "UPLOADED (2xx)" : (saved ? "FAILED (saved to Flash)" : "FAILED (Flash full)"));
         } else {
             service_.store_data(snap, now_us);
-            std::printf("Wi-Fi offline: snapshot saved to Flash (pending=%lu).\n",
+            const bool saved = (storage_.pending_count() > pending_before);
+            std::printf("%s (pending=%lu).\n",
+                        saved ? "Wi-Fi offline: snapshot saved to Flash"
+                              : "Wi-Fi offline: Flash full, snapshot dropped",
                         static_cast<unsigned long>(storage_.pending_count()));
         }
     } else if (std::strcmp(cmd, "push backlog") == 0) {
@@ -325,19 +400,30 @@ void SerialCli::print_help(const char* topic) const {
                 "  wifi set FieldNet mypass123\n");
             return;
         }
-        if (std::strcmp(topic, "api") == 0 || std::strcmp(topic, "config") == 0) {
+        if (std::strcmp(topic, "api") == 0 ||
+            std::strcmp(topic, "config") == 0 ||
+            std::strcmp(topic, "device") == 0 ||
+            std::strcmp(topic, "interval") == 0) {
             std::printf(
-                "=== Help: Server API & Config Commands ===\n"
-                "  config                   Show Device ID, SSID, Push URL, host/port/path & masked secrets.\n"
+                "=== Help: Device, Interval, Server API & Config ===\n"
+                "  config                   Show Device ID, interval, SSID, Push URL & masked secrets.\n"
+                "  device set [id]          Set unique logger ID (1..%zu non-space chars, saved in Flash).\n"
+                "  interval set <sec>       Set reporting interval (%lu..%lu s, default %lu s).\n"
                 "  api set                  Interactive prompt for HTTPS Push URL & optional Bearer token.\n"
                 "                           Masks token with '*'. Type .cancel or Ctrl+C to abort.\n"
                 "  api set <url> [token]    One-line setup; omit [token] if server needs no auth.\n"
                 "  config clear             Erase Flash config sector & revert to compiled defaults.\n"
                 "Notes:\n"
                 "  - Push URL must start with https:// (TLS 1.2) or http:// (max %zu chars).\n"
-                "  - Saving Wi-Fi or API config never erases stored lysimeter measurements.\n"
-                "Example:\n"
+                "  - Saving any setting never erases stored lysimeter measurements.\n"
+                "Examples:\n"
+                "  device set lys-plot-01\n"
+                "  interval set 360\n"
                 "  api set https://data.example.org/api/lysimeter my-secret-token\n",
+                RuntimeConfig::MAX_DEVICE_ID_LEN,
+                static_cast<unsigned long>(RuntimeConfig::MIN_INTERVAL_SEC),
+                static_cast<unsigned long>(RuntimeConfig::MAX_INTERVAL_SEC),
+                static_cast<unsigned long>(DIFF_SECONDS),
                 RuntimeConfig::MAX_URL_LEN);
             return;
         }
@@ -356,12 +442,11 @@ void SerialCli::print_help(const char* topic) const {
         if (std::strcmp(topic, "rtc") == 0) {
             std::printf(
                 "=== Help: Clock & RTC Commands ===\n"
-                "  rtc                      Show DS3231 (I2C0) epoch & OSF flag and internal AON timer.\n"
+                "  rtc                      Show DS3231 status (0=OK,1=OSF,2=Unreach,3=Dis) & AON.\n"
                 "  rtc sync                 Query SNTP (UDP 123) over Wi-Fi and update clocks if needed.\n"
-                "  rtc set <epoch>          Set DS3231 & AON manually (Unix UTC seconds >= %llu).\n"
+                "  rtc set <epoch>          Set DS3231 & AON manually (Unix UTC seconds > 0).\n"
                 "Example:\n"
-                "  rtc set 1733501000\n",
-                static_cast<unsigned long long>(MIN_VALID_EPOCH_SEC));
+                "  rtc set 1733501000\n");
             return;
         }
         if (std::strcmp(topic, "push") == 0) {
@@ -371,13 +456,13 @@ void SerialCli::print_help(const char* topic) const {
                 "                           If offline or upload fails, saves the snapshot to Flash.\n"
                 "  push backlog             Upload all queued Flash records now (up to 16 per HTTPS POST).\n"
                 "Note: Automatic intervals push every %lu s; backlog drains every 5 s when online.\n",
-                static_cast<unsigned long>(DIFF_SECONDS));
+                static_cast<unsigned long>(config_.interval_seconds()));
             return;
         }
         if (std::strcmp(topic, "logs") == 0 || std::strcmp(topic, "status") == 0) {
             std::printf(
                 "=== Help: Status & Serial Logs ===\n"
-                "  status                   Show uptime, Wi-Fi state, Flash queue, Core 1 beat, WDT, live tips.\n"
+                "  status                   Show uptime, Wi-Fi, Flash queue, Core 1 beat, WDT, error_flags, live tips.\n"
                 "  logs off                 Pause background [TAG] log lines while typing commands.\n"
                 "  logs on                  Resume background [TAG] log lines.\n"
                 "Note: Interactive prompts (wifi set / api set) auto-pause logs until finished.\n");
@@ -397,7 +482,9 @@ void SerialCli::print_help(const char* topic) const {
 
     std::printf(
         "Configuration (saved in Flash across reboots):\n"
-        "  config              Show Device ID, SSID, Push URL & masked secrets\n"
+        "  config              Show Device ID, interval, SSID, Push URL & masked secrets\n"
+        "  device set [id]     Set unique board Device ID (prompted if [id] omitted)\n"
+        "  interval set <sec>  Set reporting interval in seconds (10..86400, default 360)\n"
         "  wifi set            Guided prompt for Wi-Fi SSID & password (use if SSID has spaces)\n"
         "  wifi set <id> [pw]  One-line Wi-Fi setup; omit [pw] for open network\n"
         "  api set             Guided prompt for HTTPS Push URL & optional Bearer token\n"
@@ -433,13 +520,15 @@ void SerialCli::print_config() const {
     std::printf(
         "=== Active Runtime Config (source=%s) ===\n"
         "  Device ID : %s\n"
+        "  Interval  : %lu s\n"
         "  Wi-Fi SSID: %s\n"
         "  Wi-Fi Pass: %s\n"
         "  Push URL  : %s\n"
         "  Endpoint  : %s host=%s port=%u path=%s\n"
         "  API Token : %s\n",
         config_.is_from_flash() ? "Flash" : "Compiled defaults",
-        API_DEVICE_ID,
+        config_.device_id(),
+        static_cast<unsigned long>(config_.interval_seconds()),
         config_.wifi_ssid(),
         mask_secret(config_.wifi_password()),
         config_.push_url(),
@@ -481,16 +570,22 @@ void SerialCli::print_status() const {
     std::array<uint16_t, NUM_CHANNELS> live{};
     pulse_counter_peek(live);
     char counts_buf[96];
+    char flags_buf[128];
+    const uint32_t flags = service_.current_error_flags();
 
     std::printf(
         "=== Logger Status ===\n"
+        "  Device / Int : %s | %lu s\n"
         "  Uptime       : %llu s\n"
         "  Wi-Fi        : %s (SSID=%s)\n"
         "  Push URL     : %s\n"
         "  Flash Queue  : %lu / %lu pending (tail=%lu)\n"
         "  Core 1 Beat  : %lu ms ago\n"
         "  WDT Resets   : %lu\n"
+        "  Error Flags  : %s\n"
         "  Live Counts  : %s\n",
+        config_.device_id(),
+        static_cast<unsigned long>(config_.interval_seconds()),
         static_cast<unsigned long long>(time_us_64() / 1000000ULL),
         wifi_.state_name(),
         config_.wifi_ssid(),
@@ -500,6 +595,7 @@ void SerialCli::print_status() const {
         static_cast<unsigned long>(storage_.tail_index()),
         static_cast<unsigned long>(c1_age),
         static_cast<unsigned long>(watchdog_hw->scratch[1]),
+        format_error_flags(flags, flags_buf, sizeof(flags_buf)),
         format_counters(live, counts_buf, sizeof(counts_buf)));
 }
 
@@ -533,15 +629,18 @@ void SerialCli::print_rtc() const {
     uint64_t ds_epoch = 0;
     bool ds_osf = false;
     const bool ds_ok = rtc_.read_ds3231_raw(ds_epoch, ds_osf);
+    const Ds3231Status ds_st = rtc_.ds3231_status();
     const uint64_t aon_epoch = rtc_.read_aon_epoch();
 
     std::printf("=== Clock & RTC Diagnostics ===\n");
     if (ds_ok) {
-        std::printf("  DS3231 (I2C0) : epoch=%llu | OSF=%s\n",
+        std::printf("  DS3231 (I2C0) : epoch=%llu | OSF=%s | status=%u\n",
                     static_cast<unsigned long long>(ds_epoch),
-                    ds_osf ? "SET (battery lost power)" : "ok");
+                    ds_osf ? "SET (battery lost power)" : "ok",
+                    static_cast<unsigned>(ds_st));
     } else {
-        std::printf("  DS3231 (I2C0) : NOT RESPONDING (using internal AON fallback)\n");
+        std::printf("  DS3231 (I2C0) : NOT RESPONDING (using AON fallback | status=%u)\n",
+                    static_cast<unsigned>(ds_st));
     }
     std::printf("  Internal AON  : epoch=%llu\n",
                 static_cast<unsigned long long>(aon_epoch));
