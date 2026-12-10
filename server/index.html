@@ -202,6 +202,7 @@
     .kv-row:last-child { border-bottom: none; padding-bottom: 0; }
     .kv-key { color: var(--text-muted); flex-shrink: 0; }
     .kv-val { font-weight: 600; text-align: right; word-break: break-word; }
+    .epoch-val { display: inline-flex; align-items: center; gap: 8px; }
 
     .tone-ok { color: var(--ok); }
     .tone-warn { color: var(--warn); }
@@ -411,7 +412,14 @@
           <span id="detAuthMode" class="kv-val mono">Open (no token)</span>
         </div>
         <div class="kv-row">
-          <span class="kv-key">Server UTC</span>
+          <span class="kv-key">Live Epoch (UTC)</span>
+          <span class="kv-val mono epoch-val">
+            <span id="detServerEpoch">—</span>
+            <button id="btnCopyEpoch" type="button" class="btn-secondary btn-compact">Copy</button>
+          </span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-key">UTC Clock</span>
           <span id="detServerTime" class="kv-val mono">—</span>
         </div>
       </section>
@@ -542,6 +550,9 @@
         selectedUrl: "",
         lastData: null,
         timer: null,
+        clockTimer: null,
+        serverOffsetMs: 0,
+        lastRenderedEpoch: -1,
       };
 
       const el = {
@@ -552,6 +563,8 @@
         btnCopyUrl: document.getElementById("btnCopyUrl"),
         btnCopyCli: document.getElementById("btnCopyCli"),
         detAuthMode: document.getElementById("detAuthMode"),
+        detServerEpoch: document.getElementById("detServerEpoch"),
+        btnCopyEpoch: document.getElementById("btnCopyEpoch"),
         detServerTime: document.getElementById("detServerTime"),
         deviceSelect: document.getElementById("deviceSelect"),
         detCurFlags: document.getElementById("detCurFlags"),
@@ -641,7 +654,19 @@
           ? `api set ${state.selectedUrl} <TOKEN>`
           : `api set ${state.selectedUrl}`;
         el.detAuthMode.textContent = serverInfo.token_required ? "Bearer token required" : "Open (no token)";
-        el.detServerTime.textContent = String(serverInfo.server_epoch);
+        if (typeof serverInfo.server_epoch === "number" && serverInfo.server_epoch > 0) {
+          const deltaMs = serverInfo.server_epoch * 1000 - Date.now();
+          state.serverOffsetMs = Math.abs(deltaMs) > 2000 ? deltaMs : 0;
+          updateLiveClock();
+        }
+      }
+
+      function updateLiveClock() {
+        const epochSec = Math.floor((Date.now() + state.serverOffsetMs) / 1000);
+        if (epochSec === state.lastRenderedEpoch) return;
+        state.lastRenderedEpoch = epochSec;
+        el.detServerEpoch.textContent = String(epochSec);
+        el.detServerTime.textContent = `${new Date(epochSec * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC`;
       }
 
       function renderBitmapLegend(flagDefs, activeMask) {
@@ -991,6 +1016,10 @@
         copyText(el.cliSnippet.textContent, el.btnCopyCli, "Copy CLI");
       });
 
+      el.btnCopyEpoch.addEventListener("click", () => {
+        copyText(el.detServerEpoch.textContent, el.btnCopyEpoch, "Copy");
+      });
+
       el.deviceSelect.addEventListener("change", () => {
         state.selectedDevice = el.deviceSelect.value;
         fetchRecords();
@@ -1018,6 +1047,8 @@
       el.btnQuickSim.addEventListener("click", () => triggerSimulation(el.simScenario.value));
       el.btnRunScenario.addEventListener("click", () => triggerSimulation(el.simScenario.value));
 
+      updateLiveClock();
+      state.clockTimer = setInterval(updateLiveClock, 250);
       renderBitmapLegend(DEFAULT_FLAG_DEFS, 0);
       fetchRecords();
       state.timer = setInterval(() => {

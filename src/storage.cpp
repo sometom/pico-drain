@@ -1,6 +1,8 @@
 #include "storage.hpp"
 #include "flash_helpers.hpp"
 
+#include "hardware/watchdog.h"
+
 #include <cstring>
 
 namespace logger {
@@ -203,6 +205,7 @@ void FlashStorage::reclaim_chunk_if_empty(uint32_t chunk_index) {
 
 void FlashStorage::clear_all() {
     for (uint32_t s = 0; s < TOTAL_STORAGE_SECTORS; ++s) {
+        watchdog_update();
         flash_safe_erase_sector(FLASH_STORAGE_OFFSET + (s * FLASH_SECTOR_SIZE));
     }
     head_idx_    = 0;

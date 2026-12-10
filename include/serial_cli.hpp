@@ -27,8 +27,11 @@ public:
           rtc_(rtc),
           wifi_(wifi),
           service_(service) {}
+    ~SerialCli();
 
+    void begin();
     void poll();
+    void show_prompt();
 
 private:
     enum class Mode {
@@ -39,6 +42,15 @@ private:
         ApiUrl,
         ApiToken
     };
+
+    enum class EscState {
+        None,
+        Esc,
+        Csi
+    };
+
+    static void on_pre_log(void* ctx);
+    static void on_post_log(void* ctx);
 
     void handle_line(char* line);
     void print_help(const char* topic = nullptr) const;
@@ -56,12 +68,16 @@ private:
     WifiManager&   wifi_;
     LoggerService& service_;
 
-    Mode   mode_         = Mode::Command;
-    bool   prev_logs_    = true;
-    bool   last_was_cr_  = false;
-    char   line_buf_[256]{};
-    size_t line_len_     = 0;
-    char   temp_buf_[RuntimeConfig::MAX_URL_LEN + 1]{};
+    Mode     mode_                     = Mode::Command;
+    EscState esc_state_                = EscState::None;
+    bool     prev_logs_                = true;
+    bool     last_was_cr_              = false;
+    bool     line_overflow_            = false;
+    bool     prompt_visible_           = false;
+    bool     reprint_after_log_        = false;
+    char     line_buf_[512]{};
+    size_t   line_len_                 = 0;
+    char     temp_buf_[RuntimeConfig::MAX_URL_LEN + 1]{};
 };
 
 } // namespace logger

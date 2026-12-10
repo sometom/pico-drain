@@ -5,15 +5,20 @@
 #include "pulse_counter.hpp"
 #include "rtc_manager.hpp"
 #include "runtime_config.hpp"
+#include "serial_cli.hpp"
 #include "storage.hpp"
+#include "wifi_manager.hpp"
+#include "log.hpp"
 
 #include "hardware/i2c.h"
+#include "pico/stdlib.h"
 #include "pico_stub_common.hpp"
 
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -101,9 +106,38 @@ std::string g_last_auth_token;
 bool g_api_online = true;
 bool g_sntp_online = true;
 uint64_t g_network_epoch = 1733501000ULL;
+bool g_wifi_connected = true;
+int g_wifi_reconnect_calls = 0;
+std::deque<int> g_serial_rx_queue;
+
+int host_getchar_stub() {
+    if (g_serial_rx_queue.empty()) return PICO_ERROR_TIMEOUT;
+    const int ch = g_serial_rx_queue.front();
+    g_serial_rx_queue.pop_front();
+    return ch;
+}
 } // namespace
 
 namespace logger {
+
+bool WifiManager::init(const RuntimeConfig* config) {
+    config_ = config;
+    initialized_ = true;
+    return true;
+}
+void WifiManager::poll() {}
+void WifiManager::request_reconnect() { ++g_wifi_reconnect_calls; }
+bool WifiManager::is_connected() const { return g_wifi_connected; }
+const char* WifiManager::state_name() const { return g_wifi_connected ? "connected" : "disconnected"; }
+void WifiManager::get_status(WifiStatusInfo& out) const {
+    out = WifiStatusInfo{};
+    out.initialized = initialized_;
+    out.connected = g_wifi_connected;
+    out.state_name = state_name();
+    out.link_name = g_wifi_connected ? "UP" : "DOWN";
+    out.link_code = g_wifi_connected ? 3 : 0;
+    std::snprintf(out.ip_str, sizeof(out.ip_str), "%s", g_wifi_connected ? "192.168.1.42" : "0.0.0.0");
+}
 
 bool api_get_wifi_timestamp(uint64_t& out_epoch) {
     if (!g_api_online || !g_sntp_online) return false;
@@ -460,11 +494,138 @@ static void test_rtc_sync_and_logger_service() {
     host_sim::g_ds3231_present = true;
 }
 
+static void feed_cli(logger::SerialCli& cli, const std::string& input) {
+    for (unsigned char ch : input) {
+        g_serial_rx_queue.push_back(ch);
+    }
+    while (!g_serial_rx_queue.empty()) {
+        cli.poll();
+    }
+}
+
+static void test_serial_cli() {
+    std::memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
+    logger::error_flags_clear_all();
+    logger::pulse_counter_init();
+    host_sim::g_ds3231_present = true;
+    host_sim::g_ds3231_osf     = false;
+    host_sim::g_ds3231_epoch   = 1733501000ULL;
+    g_api_online               = true;
+    g_sntp_online              = true;
+    g_wifi_connected           = true;
+    g_wifi_reconnect_calls     = 0;
+    g_serial_rx_queue.clear();
+    host_sim::g_getchar_hook   = &host_getchar_stub;
+
+    logger::RuntimeConfig cfg;
+    cfg.init();
+    logger::FlashStorage storage;
+    storage.init();
+    logger::RtcManager rtc;
+    rtc.init();
+    logger::WifiManager wifi;
+    wifi.init(&cfg);
+    logger::LoggerService service(rtc, storage, cfg);
+    logger::SerialCli cli(cfg, storage, rtc, wifi, service);
+
+    // Silence stdout into a temp pipe? Keep normal output or capture via freopen?
+    // Keeping stdout visible lets us verify output, while asserting exact state transitions.
+    logger::set_logs_enabled(false);
+    cli.begin();
+
+    // 1) Seed baseline Wi-Fi & API, then verify .cancel in WifiPass & ApiToken preserves prior values
+    assert(cfg.set_wifi("OrigSSID", "OrigPass"));
+    assert(cfg.set_api("https://orig.example.org/api", "OrigToken"));
+
+    feed_cli(cli, "wifi set\nNewSSID\n.cancel\n");
+    assert(std::strcmp(cfg.wifi_ssid(), "OrigSSID") == 0);
+    assert(std::strcmp(cfg.wifi_password(), "OrigPass") == 0);
+
+    feed_cli(cli, "api set\nhttps://new.example.org/hook\n.cancel\n");
+    assert(std::strcmp(cfg.push_url(), "https://orig.example.org/api") == 0);
+    assert(std::strcmp(cfg.api_token(), "OrigToken") == 0);
+
+    // Also verify Ctrl+C cancels interactive prompt cleanly
+    feed_cli(cli, "wifi set\nPartial\x03");
+    assert(std::strcmp(cfg.wifi_ssid(), "OrigSSID") == 0);
+
+    // 2) Multi-space one-line commands & extra separator spaces between SSID and password
+    const int reconn_before = g_wifi_reconnect_calls;
+    feed_cli(cli, "wifi  set   FieldNet   pw_clean\n");
+    assert(std::strcmp(cfg.wifi_ssid(), "FieldNet") == 0);
+    assert(std::strcmp(cfg.wifi_password(), "pw_clean") == 0);
+    assert(g_wifi_reconnect_calls == reconn_before + 1);
+
+    // 3) Full-length api set <191-char URL> <127-char token> must not truncate
+    std::string max_url = "https://example.org/";
+    max_url.append(logger::RuntimeConfig::MAX_URL_LEN - max_url.size(), 'a');
+    std::string max_tok(logger::RuntimeConfig::MAX_TOKEN_LEN, 't');
+    assert(max_url.size() == logger::RuntimeConfig::MAX_URL_LEN);
+    assert(max_tok.size() == logger::RuntimeConfig::MAX_TOKEN_LEN);
+    feed_cli(cli, "api  set  " + max_url + "  " + max_tok + "\n");
+    assert(std::strcmp(cfg.push_url(), max_url.c_str()) == 0);
+    assert(std::strcmp(cfg.api_token(), max_tok.c_str()) == 0);
+
+    // 4) Arrow escape sequences ignored & multi-space commands work
+    feed_cli(cli, "\x1b[A\x1b[Ddevice   set   lys-cli-test-09\n");
+    assert(std::strcmp(cfg.device_id(), "lys-cli-test-09") == 0);
+
+    feed_cli(cli, "interval   set   180\n");
+    assert(cfg.interval_seconds() == 180);
+    assert(logger::pulse_counter_get_interval_seconds() == 180);
+
+    feed_cli(cli, "rtc   set   1733600000\n");
+    assert(host_sim::g_ds3231_epoch == 1733600000ULL);
+
+    // Test rtc sync success, SNTP fail, and Wi-Fi disconnected fail
+    g_wifi_connected = true;
+    g_sntp_online    = true;
+    g_network_epoch  = 1733600500ULL;
+    feed_cli(cli, "rtc   sync\n");
+    assert(host_sim::g_ds3231_epoch == 1733600500ULL);
+    assert(host_sim::g_aon_epoch == 1733600500ULL);
+
+    g_sntp_online   = false;
+    g_network_epoch = 1733600999ULL;
+    feed_cli(cli, "rtc sync\n");
+    assert(host_sim::g_ds3231_epoch == 1733600500ULL);
+
+    g_wifi_connected = false;
+    g_sntp_online    = true;
+    feed_cli(cli, "rtc sync\n");
+    assert(host_sim::g_ds3231_epoch == 1733600500ULL);
+    g_wifi_connected = true;
+
+    // 5) ? <topic>, logs on/off, data clear CONFIRM, config clear
+    feed_cli(cli, "? wifi\n?  api\nhelp   rtc\n");
+    feed_cli(cli, "logs  on\n");
+    assert(logger::logs_enabled());
+    feed_cli(cli, "logs  off\n");
+    assert(!logger::logs_enabled());
+
+    std::array<uint16_t, 16> rec{};
+    rec[0] = 3;
+    assert(storage.append(1733600000ULL, rec));
+    assert(storage.pending_count() == 1);
+    feed_cli(cli, "data  clear\n");
+    assert(storage.pending_count() == 1);
+    feed_cli(cli, "data  clear  CONFIRM\n");
+    assert(storage.pending_count() == 0);
+
+    feed_cli(cli, "config  clear\n");
+    assert(!cfg.is_from_flash());
+    assert(cfg.interval_seconds() == logger::DIFF_SECONDS);
+
+    host_sim::g_getchar_hook = nullptr;
+    g_serial_rx_queue.clear();
+}
+
 int main() {
     test_pio_dma_debounce_16ch();
     test_runtime_config_and_url_parser();
     test_flash_soa_storage_and_wear_leveling();
     test_rtc_sync_and_logger_service();
-    std::printf("ALL HOST TESTS PASSED (16ch PIO+DMA filter, error_flags bitmap, runtime Flash config, Flash SoA, conditional RTC sync, HTTPS upload)\n");
+    test_serial_cli();
+    std::printf("ALL HOST TESTS PASSED (16ch PIO+DMA filter, error_flags bitmap, runtime Flash config, Flash SoA, conditional RTC sync, HTTPS upload, Serial CLI)\n");
     return 0;
 }

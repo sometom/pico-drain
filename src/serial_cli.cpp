@@ -21,13 +21,60 @@ namespace logger {
 
 namespace {
 
-char* trim_ws(char* s) {
+char* skip_ws(char* s) {
     while (*s && std::isspace(static_cast<unsigned char>(*s))) ++s;
+    return s;
+}
+
+char* trim_ws(char* s) {
+    s = skip_ws(s);
     size_t len = std::strlen(s);
     while (len > 0 && std::isspace(static_cast<unsigned char>(s[len - 1]))) {
         s[--len] = '\0';
     }
     return s;
+}
+
+char* next_token(char*& cursor) {
+    char* tok = skip_ws(cursor);
+    if (*tok == '\0') {
+        cursor = tok;
+        return nullptr;
+    }
+    char* p = tok;
+    while (*p && !std::isspace(static_cast<unsigned char>(*p))) ++p;
+    if (*p != '\0') {
+        *p = '\0';
+        cursor = p + 1;
+    } else {
+        cursor = p;
+    }
+    return tok;
+}
+
+bool is_cancel_keyword(const char* s) {
+    if (!s) return false;
+    while (*s && std::isspace(static_cast<unsigned char>(*s))) ++s;
+    if (std::strncmp(s, ".cancel", 7) != 0) return false;
+    s += 7;
+    while (*s) {
+        if (!std::isspace(static_cast<unsigned char>(*s))) return false;
+        ++s;
+    }
+    return true;
+}
+
+bool parse_strict_u64(const char* arg, uint64_t& out) {
+    if (!arg || arg[0] == '\0') return false;
+    for (const char* p = arg; *p; ++p) {
+        if (!std::isdigit(static_cast<unsigned char>(*p))) return false;
+    }
+    char* endptr = nullptr;
+    errno = 0;
+    const unsigned long long val = std::strtoull(arg, &endptr, 10);
+    if (errno == ERANGE || !endptr || *endptr != '\0') return false;
+    out = static_cast<uint64_t>(val);
+    return true;
 }
 
 const char* mask_secret(const char* s) {
@@ -36,20 +83,63 @@ const char* mask_secret(const char* s) {
 
 } // namespace
 
+SerialCli::~SerialCli() {
+    if (g_log_hook_ctx == this) {
+        g_pre_log_hook  = nullptr;
+        g_post_log_hook = nullptr;
+        g_log_hook_ctx  = nullptr;
+    }
+}
+
+void SerialCli::begin() {
+    g_log_hook_ctx  = this;
+    g_pre_log_hook  = &SerialCli::on_pre_log;
+    g_post_log_hook = &SerialCli::on_post_log;
+    show_prompt();
+}
+
+void SerialCli::on_pre_log(void* ctx) {
+    auto* self = static_cast<SerialCli*>(ctx);
+    if (!self || !self->prompt_visible_) return;
+    std::putchar('\n');
+    std::fflush(stdout);
+    self->prompt_visible_    = false;
+    self->reprint_after_log_ = true;
+}
+
+void SerialCli::on_post_log(void* ctx) {
+    auto* self = static_cast<SerialCli*>(ctx);
+    if (!self || !self->reprint_after_log_) return;
+    self->reprint_after_log_ = false;
+    self->show_prompt();
+}
+
+void SerialCli::show_prompt() {
+    if (mode_ != Mode::Command || prompt_visible_) return;
+    std::printf("> ");
+    for (size_t i = 0; i < line_len_; ++i) {
+        std::putchar(line_buf_[i]);
+    }
+    std::fflush(stdout);
+    prompt_visible_ = true;
+}
+
 void SerialCli::enter_prompt(Mode mode, const char* prompt_text) {
     if (mode_ == Mode::Command) {
         prev_logs_ = logs_enabled();
         set_logs_enabled(false);
     }
-    mode_ = mode;
+    mode_           = mode;
+    prompt_visible_ = false;
     std::printf("%s", prompt_text);
     std::fflush(stdout);
 }
 
 void SerialCli::exit_prompt() {
-    mode_ = Mode::Command;
+    mode_        = Mode::Command;
     temp_buf_[0] = '\0';
     set_logs_enabled(prev_logs_);
+    show_prompt();
 }
 
 void SerialCli::poll() {
@@ -57,13 +147,31 @@ void SerialCli::poll() {
         const int ch = getchar_timeout_us(0);
         if (ch == PICO_ERROR_TIMEOUT) break;
 
+        if (esc_state_ == EscState::Esc) {
+            esc_state_ = (ch == '[') ? EscState::Csi : EscState::None;
+            continue;
+        }
+        if (esc_state_ == EscState::Csi) {
+            if (ch >= 0x40 && ch <= 0x7E) {
+                esc_state_ = EscState::None;
+            }
+            continue;
+        }
+        if (ch == 0x1B) {
+            esc_state_ = EscState::Esc;
+            continue;
+        }
+
         if (ch == 0x03) { // Ctrl+C cancels interactive prompt or current line
-            line_len_ = 0;
+            line_len_      = 0;
+            line_overflow_ = false;
+            prompt_visible_ = false;
             if (mode_ != Mode::Command) {
                 std::printf("^C\nCancelled.\n");
                 exit_prompt();
             } else {
                 std::printf("^C\n");
+                show_prompt();
             }
             std::fflush(stdout);
             last_was_cr_ = false;
@@ -79,13 +187,32 @@ void SerialCli::poll() {
         if (ch == '\r' || ch == '\n') {
             std::putchar('\n');
             std::fflush(stdout);
+            prompt_visible_ = false;
+            if (line_overflow_) {
+                line_len_      = 0;
+                line_overflow_ = false;
+                std::printf("Error: Input line too long (max %zu chars).\n", sizeof(line_buf_) - 1);
+                if (mode_ != Mode::Command) {
+                    exit_prompt();
+                } else {
+                    show_prompt();
+                }
+                continue;
+            }
             line_buf_[line_len_] = '\0';
             line_len_ = 0;
             handle_line(line_buf_);
+            if (mode_ == Mode::Command) {
+                show_prompt();
+            }
             continue;
         }
 
         if (ch == '\b' || ch == 0x7F) {
+            if (line_overflow_) {
+                line_overflow_ = false;
+                continue;
+            }
             if (line_len_ > 0) {
                 --line_len_;
                 std::printf("\b \b");
@@ -94,14 +221,18 @@ void SerialCli::poll() {
             continue;
         }
 
-        if (ch >= 0x20 && ch < 0x7F && line_len_ + 1 < sizeof(line_buf_)) {
-            line_buf_[line_len_++] = static_cast<char>(ch);
-            if (mode_ == Mode::WifiPass || mode_ == Mode::ApiToken) {
-                std::putchar('*');
+        if (ch >= 0x20 && ch < 0x7F) {
+            if (line_len_ + 1 < sizeof(line_buf_)) {
+                line_buf_[line_len_++] = static_cast<char>(ch);
+                if (mode_ == Mode::WifiPass || mode_ == Mode::ApiToken) {
+                    std::putchar('*');
+                } else {
+                    std::putchar(ch);
+                }
+                std::fflush(stdout);
             } else {
-                std::putchar(ch);
+                line_overflow_ = true;
             }
-            std::fflush(stdout);
         }
     }
 }
@@ -137,11 +268,16 @@ void SerialCli::handle_line(char* raw_line) {
             return;
         }
         std::snprintf(temp_buf_, sizeof(temp_buf_), "%s", ssid);
-        enter_prompt(Mode::WifiPass, "Enter Wi-Fi Password (leave empty for open network): ");
+        enter_prompt(Mode::WifiPass, "Enter Wi-Fi Password (leave empty for open network, .cancel to abort): ");
         return;
     }
 
     if (mode_ == Mode::WifiPass) {
+        if (is_cancel_keyword(raw_line)) {
+            std::printf("Wi-Fi setup cancelled.\n");
+            exit_prompt();
+            return;
+        }
         if (std::strlen(raw_line) > RuntimeConfig::MAX_PASS_LEN) {
             std::printf("Error: Password exceeds %zu characters.\n", RuntimeConfig::MAX_PASS_LEN);
             exit_prompt();
@@ -172,12 +308,17 @@ void SerialCli::handle_line(char* raw_line) {
             return;
         }
         std::snprintf(temp_buf_, sizeof(temp_buf_), "%s", url);
-        enter_prompt(Mode::ApiToken, "Enter API Bearer Token (leave empty if none): ");
+        enter_prompt(Mode::ApiToken, "Enter API Bearer Token (leave empty if none, .cancel to abort): ");
         return;
     }
 
     if (mode_ == Mode::ApiToken) {
         char* token = trim_ws(raw_line);
+        if (std::strcmp(token, ".cancel") == 0) {
+            std::printf("API setup cancelled.\n");
+            exit_prompt();
+            return;
+        }
         if (std::strlen(token) > RuntimeConfig::MAX_TOKEN_LEN) {
             std::printf("Error: Token exceeds %zu characters.\n", RuntimeConfig::MAX_TOKEN_LEN);
             exit_prompt();
@@ -192,194 +333,244 @@ void SerialCli::handle_line(char* raw_line) {
         return;
     }
 
-    char* cmd = trim_ws(raw_line);
-    if (cmd[0] == '\0') return;
+    char* trimmed = trim_ws(raw_line);
+    if (trimmed[0] == '\0') return;
 
-    if (std::strcmp(cmd, "help") == 0 || std::strcmp(cmd, "?") == 0) {
-        print_help(nullptr);
-    } else if (std::strncmp(cmd, "help ", 5) == 0) {
-        print_help(trim_ws(cmd + 5));
-    } else if (std::strcmp(cmd, "status") == 0) {
-        print_status();
-    } else if (std::strcmp(cmd, "config") == 0) {
-        print_config();
-    } else if (std::strcmp(cmd, "config clear") == 0) {
-        config_.clear_to_defaults();
-        pulse_counter_set_interval_seconds(config_.interval_seconds());
-        std::printf("Runtime config cleared; reverted to compiled defaults.\n");
-        wifi_.request_reconnect();
-    } else if (std::strcmp(cmd, "device set") == 0) {
-        enter_prompt(Mode::DeviceId, "Enter Device ID (.cancel to abort): ");
-    } else if (std::strncmp(cmd, "device set ", 11) == 0) {
-        char* id = trim_ws(cmd + 11);
-        if (config_.set_device_id(id)) {
-            std::printf("Saved Device ID '%s' to Flash.\n", config_.device_id());
+    char* cursor = trimmed;
+    char* verb = next_token(cursor);
+    if (!verb) return;
+
+    if (std::strcmp(verb, "help") == 0 || std::strcmp(verb, "?") == 0) {
+        char* topic = next_token(cursor);
+        print_help(topic);
+    } else if (std::strcmp(verb, "status") == 0) {
+        if (next_token(cursor)) {
+            std::printf("Error: Usage 'status'.\n");
         } else {
-            std::printf("Error: Invalid Device ID (1..%zu non-space printable chars, no quotes).\n",
-                        RuntimeConfig::MAX_DEVICE_ID_LEN);
+            print_status();
         }
-    } else if (std::strcmp(cmd, "interval set") == 0) {
-        std::printf("Error: Interval must be %lu..%lu seconds (e.g. 'interval set 360').\n",
-                    static_cast<unsigned long>(RuntimeConfig::MIN_INTERVAL_SEC),
-                    static_cast<unsigned long>(RuntimeConfig::MAX_INTERVAL_SEC));
-    } else if (std::strncmp(cmd, "interval set ", 13) == 0) {
-        const char* arg = trim_ws(cmd + 13);
-        char* endptr = nullptr;
-        errno = 0;
-        const unsigned long val = std::strtoul(arg, &endptr, 10);
-        if (arg[0] == '\0' || errno == ERANGE || !endptr || *endptr != '\0' ||
-            val < RuntimeConfig::MIN_INTERVAL_SEC || val > RuntimeConfig::MAX_INTERVAL_SEC) {
-            std::printf("Error: Interval must be %lu..%lu seconds (e.g. 'interval set 360').\n",
-                        static_cast<unsigned long>(RuntimeConfig::MIN_INTERVAL_SEC),
-                        static_cast<unsigned long>(RuntimeConfig::MAX_INTERVAL_SEC));
-        } else if (config_.set_interval_seconds(static_cast<uint32_t>(val))) {
+    } else if (std::strcmp(verb, "config") == 0) {
+        char* sub = next_token(cursor);
+        if (!sub) {
+            print_config();
+        } else if (std::strcmp(sub, "clear") == 0 && !next_token(cursor)) {
+            config_.clear_to_defaults();
             pulse_counter_set_interval_seconds(config_.interval_seconds());
-            std::printf("Saved interval %lu s to Flash and updated Core 1 timer.\n",
-                        static_cast<unsigned long>(config_.interval_seconds()));
+            std::printf("Runtime config cleared; reverted to compiled defaults.\n");
+            wifi_.request_reconnect();
         } else {
-            std::printf("Error: Failed to save interval.\n");
+            std::printf("Error: Usage 'config' or 'config clear'.\n");
         }
-    } else if (std::strcmp(cmd, "wifi reconnect") == 0) {
-        wifi_.request_reconnect();
-        std::printf("Wi-Fi reconnect triggered.\n");
-    } else if (std::strcmp(cmd, "wifi state") == 0) {
-        print_wifi_state();
-    } else if (std::strcmp(cmd, "wifi set") == 0) {
-        enter_prompt(Mode::WifiSsid, "Enter Wi-Fi SSID (.cancel to abort): ");
-    } else if (std::strncmp(cmd, "wifi set ", 9) == 0) {
-        char* arg = trim_ws(cmd + 9);
-        char* space = std::strchr(arg, ' ');
-        if (!space) {
-            if (config_.set_wifi(arg, "")) {
-                std::printf("Saved open Wi-Fi SSID '%s' to Flash. Reconnecting...\n", config_.wifi_ssid());
-                wifi_.request_reconnect();
+    } else if (std::strcmp(verb, "device") == 0) {
+        char* sub = next_token(cursor);
+        if (sub && std::strcmp(sub, "set") == 0) {
+            char* id = skip_ws(cursor);
+            if (id[0] == '\0') {
+                enter_prompt(Mode::DeviceId, "Enter Device ID (.cancel to abort): ");
+            } else if (config_.set_device_id(id)) {
+                std::printf("Saved Device ID '%s' to Flash.\n", config_.device_id());
             } else {
-                std::printf("Usage: wifi set <ssid> <password> (or run 'wifi set' interactively)\n");
+                std::printf("Error: Invalid Device ID (1..%zu non-space printable chars, no quotes).\n",
+                            RuntimeConfig::MAX_DEVICE_ID_LEN);
             }
         } else {
-            *space = '\0';
-            char* pass = space + 1;
-            if (config_.set_wifi(arg, pass)) {
-                std::printf("Saved Wi-Fi SSID '%s' to Flash. Reconnecting...\n", config_.wifi_ssid());
-                wifi_.request_reconnect();
+            std::printf("Error: Usage 'device set [id]'.\n");
+        }
+    } else if (std::strcmp(verb, "interval") == 0) {
+        char* sub = next_token(cursor);
+        if (sub && std::strcmp(sub, "set") == 0) {
+            char* arg = next_token(cursor);
+            uint64_t val = 0;
+            if (!arg || next_token(cursor) || !parse_strict_u64(arg, val) ||
+                val < RuntimeConfig::MIN_INTERVAL_SEC || val > RuntimeConfig::MAX_INTERVAL_SEC) {
+                std::printf("Error: Interval must be %lu..%lu seconds (e.g. 'interval set 360').\n",
+                            static_cast<unsigned long>(RuntimeConfig::MIN_INTERVAL_SEC),
+                            static_cast<unsigned long>(RuntimeConfig::MAX_INTERVAL_SEC));
+            } else if (config_.set_interval_seconds(static_cast<uint32_t>(val))) {
+                pulse_counter_set_interval_seconds(config_.interval_seconds());
+                std::printf("Saved interval %lu s to Flash and updated Core 1 timer.\n",
+                            static_cast<unsigned long>(config_.interval_seconds()));
             } else {
-                std::printf("Error: Invalid SSID or password length.\n");
+                std::printf("Error: Failed to save interval.\n");
             }
-        }
-    } else if (std::strcmp(cmd, "api set") == 0) {
-        enter_prompt(Mode::ApiUrl, "Enter HTTPS Push URL (.cancel to abort): ");
-    } else if (std::strncmp(cmd, "api set ", 8) == 0) {
-        char* arg = trim_ws(cmd + 8);
-        char* space = std::strchr(arg, ' ');
-        const char* token = "";
-        if (space) {
-            *space = '\0';
-            token = trim_ws(space + 1);
-        }
-        if (config_.set_api(arg, token)) {
-            std::printf("Saved Push URL '%s' to Flash.\n", config_.push_url());
         } else {
-            std::printf("Error: Invalid URL or token length.\n");
+            std::printf("Error: Usage 'interval set <sec>'.\n");
         }
-    } else if (std::strcmp(cmd, "data") == 0) {
-        print_data(10);
-    } else if (std::strcmp(cmd, "data clear CONFIRM") == 0) {
-        std::printf("Erasing stored measurements...\n");
-        watchdog_update();
-        storage_.clear_all();
-        std::printf("Flash measurement storage cleared (pending=0).\n");
-    } else if (std::strcmp(cmd, "data clear") == 0) {
-        std::printf("Confirmation required. Run: data clear CONFIRM\n");
-    } else if (std::strncmp(cmd, "data ", 5) == 0) {
-        const char* arg = trim_ws(cmd + 5);
-        char* endptr = nullptr;
-        errno = 0;
-        const long n = std::strtol(arg, &endptr, 10);
-        if (arg[0] == '\0' || errno == ERANGE || !endptr || *endptr != '\0' || n < 1 || n > 32) {
-            std::printf("Error: Usage 'data [1..32]' or 'data clear CONFIRM'.\n");
-        } else {
-            print_data(static_cast<size_t>(n));
-        }
-    } else if (std::strcmp(cmd, "rtc") == 0) {
-        print_rtc();
-    } else if (std::strcmp(cmd, "rtc sync") == 0) {
-        if (!wifi_.is_connected()) {
-            std::printf("Error: Wi-Fi is not connected.\n");
-        } else {
-            uint64_t epoch = 0;
-            if (api_get_wifi_timestamp(epoch)) {
-                rtc_.sync_from_network(epoch);
-                std::printf("Synced RTC & AON to SNTP epoch=%llu.\n",
-                            static_cast<unsigned long long>(epoch));
+    } else if (std::strcmp(verb, "wifi") == 0) {
+        char* sub = next_token(cursor);
+        if (sub && std::strcmp(sub, "reconnect") == 0 && !next_token(cursor)) {
+            wifi_.request_reconnect();
+            std::printf("Wi-Fi reconnect triggered.\n");
+        } else if (sub && std::strcmp(sub, "state") == 0 && !next_token(cursor)) {
+            print_wifi_state();
+        } else if (sub && std::strcmp(sub, "set") == 0) {
+            char* ssid = next_token(cursor);
+            if (!ssid) {
+                enter_prompt(Mode::WifiSsid, "Enter Wi-Fi SSID (.cancel to abort): ");
             } else {
-                std::printf("SNTP sync failed.\n");
+                char* pass = skip_ws(cursor);
+                if (pass[0] == '\0') {
+                    if (config_.set_wifi(ssid, "")) {
+                        std::printf("Saved open Wi-Fi SSID '%s' to Flash. Reconnecting...\n",
+                                    config_.wifi_ssid());
+                        wifi_.request_reconnect();
+                    } else {
+                        std::printf("Usage: wifi set <ssid> <password> (or run 'wifi set' interactively)\n");
+                    }
+                } else if (config_.set_wifi(ssid, pass)) {
+                    std::printf("Saved Wi-Fi SSID '%s' to Flash. Reconnecting...\n", config_.wifi_ssid());
+                    wifi_.request_reconnect();
+                } else {
+                    std::printf("Error: Invalid SSID or password length.\n");
+                }
             }
+        } else {
+            std::printf("Error: Usage 'wifi set [<ssid> [pass]]', 'wifi state', or 'wifi reconnect'.\n");
         }
-    } else if (std::strcmp(cmd, "rtc set") == 0) {
-        std::printf("Error: Usage 'rtc set <epoch>' (Unix UTC seconds > 0).\n");
-    } else if (std::strncmp(cmd, "rtc set ", 8) == 0) {
-        const char* arg = trim_ws(cmd + 8);
-        bool digits_only = (arg[0] != '\0');
-        for (const char* p = arg; *p; ++p) {
-            if (!std::isdigit(static_cast<unsigned char>(*p))) {
-                digits_only = false;
-                break;
+    } else if (std::strcmp(verb, "api") == 0) {
+        char* sub = next_token(cursor);
+        if (sub && std::strcmp(sub, "set") == 0) {
+            char* url = next_token(cursor);
+            if (!url) {
+                enter_prompt(Mode::ApiUrl, "Enter Push URL (https:// or http://, .cancel to abort): ");
+            } else {
+                char* token = skip_ws(cursor);
+                if (config_.set_api(url, token)) {
+                    std::printf("Saved Push URL '%s' to Flash.\n", config_.push_url());
+                } else {
+                    std::printf("Error: Invalid URL or token length.\n");
+                }
             }
-        }
-        char* endptr = nullptr;
-        errno = 0;
-        const unsigned long long epoch = digits_only ? std::strtoull(arg, &endptr, 10) : 0ULL;
-        if (!digits_only || errno == ERANGE || !endptr || *endptr != '\0' ||
-            !rtc_.set_manual_epoch(static_cast<uint64_t>(epoch))) {
-            std::printf("Error: Epoch must be a positive integer > 0 (e.g. 'rtc set 1733501000').\n");
         } else {
-            std::printf("DS3231 & AON manually set to epoch=%llu.\n", epoch);
+            std::printf("Error: Usage 'api set [<url> [token]]'.\n");
         }
-    } else if (std::strcmp(cmd, "push") == 0) {
-        std::array<uint16_t, NUM_CHANNELS> snap{};
-        pulse_counter_snapshot_and_reset(snap);
-        const uint64_t now_us = time_us_64();
-        char counts_buf[96];
-        std::printf("Manual snapshot: Ch[0..15]=%s\n",
-                    format_counters(snap, counts_buf, sizeof(counts_buf)));
-        const uint32_t pending_before = storage_.pending_count();
-        if (wifi_.is_connected()) {
-            const bool ok = service_.upload_data(snap, now_us);
-            const bool saved = (storage_.pending_count() > pending_before);
-            std::printf("Manual push result: %s\n",
-                        ok ? "UPLOADED (2xx)" : (saved ? "FAILED (saved to Flash)" : "FAILED (Flash full)"));
-        } else {
-            service_.store_data(snap, now_us);
-            const bool saved = (storage_.pending_count() > pending_before);
-            std::printf("%s (pending=%lu).\n",
-                        saved ? "Wi-Fi offline: snapshot saved to Flash"
-                              : "Wi-Fi offline: Flash full, snapshot dropped",
-                        static_cast<unsigned long>(storage_.pending_count()));
-        }
-    } else if (std::strcmp(cmd, "push backlog") == 0) {
-        if (!wifi_.is_connected()) {
-            std::printf("Error: Wi-Fi is not connected.\n");
-        } else if (storage_.pending_count() == 0) {
-            std::printf("No backlog records stored in Flash.\n");
-        } else {
-            size_t total = 0;
-            while (storage_.pending_count() > 0) {
+    } else if (std::strcmp(verb, "data") == 0) {
+        char* sub = next_token(cursor);
+        if (!sub) {
+            print_data(10);
+        } else if (std::strcmp(sub, "clear") == 0) {
+            char* confirm = next_token(cursor);
+            if (confirm && std::strcmp(confirm, "CONFIRM") == 0 && !next_token(cursor)) {
+                std::printf("Erasing stored measurements...\n");
                 watchdog_update();
-                const size_t n = service_.flush_pending_storage();
-                if (n == 0) break;
-                total += n;
+                storage_.clear_all();
+                std::printf("Flash measurement storage cleared (pending=0).\n");
+            } else {
+                std::printf("Confirmation required. Run: data clear CONFIRM\n");
             }
-            std::printf("Drained %zu record(s); remaining=%lu.\n",
-                        total, static_cast<unsigned long>(storage_.pending_count()));
+        } else {
+            uint64_t n = 0;
+            if (next_token(cursor) || !parse_strict_u64(sub, n) || n < 1 || n > 32) {
+                std::printf("Error: Usage 'data [1..32]' or 'data clear CONFIRM'.\n");
+            } else {
+                print_data(static_cast<size_t>(n));
+            }
         }
-    } else if (std::strcmp(cmd, "logs on") == 0) {
-        set_logs_enabled(true);
-        std::printf("Background logs enabled.\n");
-    } else if (std::strcmp(cmd, "logs off") == 0) {
-        set_logs_enabled(false);
-        std::printf("Background logs paused.\n");
+    } else if (std::strcmp(verb, "rtc") == 0) {
+        char* sub = next_token(cursor);
+        if (!sub) {
+            print_rtc();
+        } else if (std::strcmp(sub, "sync") == 0 && !next_token(cursor)) {
+            if (!wifi_.is_connected()) {
+                std::printf("RTC sync FAILED: Wi-Fi is not connected.\n");
+            } else {
+                std::printf("Querying SNTP (%s:%u)...\n",
+                            API_NTP_SERVER_HOST,
+                            static_cast<unsigned>(API_NTP_SERVER_PORT));
+                std::fflush(stdout);
+                uint64_t epoch = 0;
+                if (!api_get_wifi_timestamp(epoch)) {
+                    std::printf("RTC sync FAILED: SNTP query failed (check internet / UDP %u).\n",
+                                static_cast<unsigned>(API_NTP_SERVER_PORT));
+                } else {
+                    rtc_.sync_from_network(epoch);
+                    uint64_t ds_epoch = 0;
+                    bool ds_osf = false;
+                    const bool ds_ok = rtc_.read_ds3231_raw(ds_epoch, ds_osf);
+                    const uint64_t aon_epoch = rtc_.read_aon_epoch();
+                    if (ds_ok && !ds_osf) {
+                        std::printf("RTC sync SUCCESS: SNTP epoch=%llu (DS3231=%llu, AON=%llu).\n",
+                                    static_cast<unsigned long long>(epoch),
+                                    static_cast<unsigned long long>(ds_epoch),
+                                    static_cast<unsigned long long>(aon_epoch));
+                    } else if (ds_ok && ds_osf) {
+                        std::printf("RTC sync FAILED: SNTP epoch=%llu received, but DS3231 write failed (OSF still set).\n",
+                                    static_cast<unsigned long long>(epoch));
+                    } else {
+                        std::printf("RTC sync SUCCESS (AON only): SNTP epoch=%llu (AON=%llu; DS3231 not responding on I2C0).\n",
+                                    static_cast<unsigned long long>(epoch),
+                                    static_cast<unsigned long long>(aon_epoch));
+                    }
+                }
+            }
+        } else if (std::strcmp(sub, "set") == 0) {
+            char* arg = next_token(cursor);
+            uint64_t epoch = 0;
+            if (!arg || next_token(cursor) || !parse_strict_u64(arg, epoch) ||
+                !rtc_.set_manual_epoch(epoch)) {
+                std::printf("Error: Epoch must be a positive integer > 0 (e.g. 'rtc set 1733501000').\n");
+            } else {
+                std::printf("DS3231 & AON manually set to epoch=%llu.\n",
+                            static_cast<unsigned long long>(epoch));
+            }
+        } else {
+            std::printf("Error: Usage 'rtc', 'rtc sync', or 'rtc set <epoch>'.\n");
+        }
+    } else if (std::strcmp(verb, "push") == 0) {
+        char* sub = next_token(cursor);
+        if (!sub) {
+            std::array<uint16_t, NUM_CHANNELS> snap{};
+            pulse_counter_snapshot_and_reset(snap);
+            const uint64_t now_us = time_us_64();
+            char counts_buf[96];
+            std::printf("Manual snapshot: Ch[0..15]=%s\n",
+                        format_counters(snap, counts_buf, sizeof(counts_buf)));
+            const uint32_t pending_before = storage_.pending_count();
+            if (wifi_.is_connected()) {
+                const bool ok = service_.upload_data(snap, now_us);
+                const bool saved = (storage_.pending_count() > pending_before);
+                std::printf("Manual push result: %s\n",
+                            ok ? "UPLOADED (2xx)" : (saved ? "FAILED (saved to Flash)" : "FAILED (Flash full)"));
+            } else {
+                service_.store_data(snap, now_us);
+                const bool saved = (storage_.pending_count() > pending_before);
+                std::printf("%s (pending=%lu).\n",
+                            saved ? "Wi-Fi offline: snapshot saved to Flash"
+                                  : "Wi-Fi offline: Flash full, snapshot dropped",
+                            static_cast<unsigned long>(storage_.pending_count()));
+            }
+        } else if (std::strcmp(sub, "backlog") == 0 && !next_token(cursor)) {
+            if (!wifi_.is_connected()) {
+                std::printf("Error: Wi-Fi is not connected.\n");
+            } else if (storage_.pending_count() == 0) {
+                std::printf("No backlog records stored in Flash.\n");
+            } else {
+                size_t total = 0;
+                while (storage_.pending_count() > 0) {
+                    watchdog_update();
+                    const size_t n = service_.flush_pending_storage();
+                    if (n == 0) break;
+                    total += n;
+                }
+                std::printf("Drained %zu record(s); remaining=%lu.\n",
+                            total, static_cast<unsigned long>(storage_.pending_count()));
+            }
+        } else {
+            std::printf("Error: Usage 'push' or 'push backlog'.\n");
+        }
+    } else if (std::strcmp(verb, "logs") == 0) {
+        char* sub = next_token(cursor);
+        if (sub && std::strcmp(sub, "on") == 0 && !next_token(cursor)) {
+            set_logs_enabled(true);
+            std::printf("Background logs enabled.\n");
+        } else if (sub && std::strcmp(sub, "off") == 0 && !next_token(cursor)) {
+            set_logs_enabled(false);
+            std::printf("Background logs paused.\n");
+        } else {
+            std::printf("Error: Usage 'logs on' or 'logs off'.\n");
+        }
     } else {
-        std::printf("Unknown command '%s'. Type 'help' for commands.\n", cmd);
+        std::printf("Unknown command '%s'. Type 'help' for commands.\n", verb);
     }
     std::fflush(stdout);
 }
@@ -409,7 +600,7 @@ void SerialCli::print_help(const char* topic) const {
                 "  config                   Show Device ID, interval, SSID, Push URL & masked secrets.\n"
                 "  device set [id]          Set unique logger ID (1..%zu non-space chars, saved in Flash).\n"
                 "  interval set <sec>       Set reporting interval (%lu..%lu s, default %lu s).\n"
-                "  api set                  Interactive prompt for HTTPS Push URL & optional Bearer token.\n"
+                "  api set                  Interactive prompt for Push URL & optional Bearer token.\n"
                 "                           Masks token with '*'. Type .cancel or Ctrl+C to abort.\n"
                 "  api set <url> [token]    One-line setup; omit [token] if server needs no auth.\n"
                 "  config clear             Erase Flash config sector & revert to compiled defaults.\n"
@@ -474,7 +665,7 @@ void SerialCli::print_help(const char* topic) const {
     std::printf(
         "=== Lysimeter Logger USB Serial Console (115200 baud) ===\n"
         "How to use:\n"
-        "  - Type a command and press Enter. Run 'logs off' to pause noisy logs while typing.\n"
+        "  - Type a command at the '>' prompt and press Enter. Run 'logs off' to pause noisy logs.\n"
         "  - Use 'wifi set' or 'api set' without args for guided prompts (masks secrets).\n"
         "  - Press Ctrl+C (or type .cancel) anytime to abort an interactive prompt.\n"
         "  - Saving Wi-Fi or API settings only updates config Flash; data is preserved.\n\n");
@@ -487,7 +678,7 @@ void SerialCli::print_help(const char* topic) const {
         "  interval set <sec>  Set reporting interval in seconds (10..86400, default 360)\n"
         "  wifi set            Guided prompt for Wi-Fi SSID & password (use if SSID has spaces)\n"
         "  wifi set <id> [pw]  One-line Wi-Fi setup; omit [pw] for open network\n"
-        "  api set             Guided prompt for HTTPS Push URL & optional Bearer token\n"
+        "  api set             Guided prompt for Push URL & optional Bearer token\n"
         "  api set <url> [tok] One-line server setup (must start with https:// or http://)\n"
         "  config clear        Erase Flash config and revert to compiled defaults\n\n");
     watchdog_update();
@@ -511,7 +702,7 @@ void SerialCli::print_help(const char* topic) const {
         "  push                Snapshot & reset live counters now and upload (or store if offline)\n"
         "  push backlog        Drain all queued Flash records to server now (16 per batch)\n"
         "  logs on | off       Resume or pause background [TAG] log output\n"
-        "  help [topic] | ?    Show this menu, or examples for: wifi, api, data, rtc, push, logs\n");
+        "  help | ? [topic]    Show this menu, or examples for: wifi, api, data, rtc, push, logs\n");
 }
 
 void SerialCli::print_config() const {

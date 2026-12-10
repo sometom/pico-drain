@@ -67,6 +67,7 @@ int main() {
 
     logger::LoggerService service(rtc, storage, config);
     logger::SerialCli cli(config, storage, rtc, wifi, service);
+    cli.begin();
     logger::IntervalSnapshot snap{};
     uint32_t last_backlog_attempt_ms = 0;
     bool c1_stall_logged = false;

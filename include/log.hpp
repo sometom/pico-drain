@@ -36,10 +36,15 @@ inline const char* format_counters(const std::array<uint16_t, NUM_CHANNELS>& cou
     return buf;
 }
 
+inline void (*g_pre_log_hook)(void*)  = nullptr;
+inline void (*g_post_log_hook)(void*) = nullptr;
+inline void* g_log_hook_ctx           = nullptr;
+
 // Core 0 only: never call from Core 1, ISRs, or lwIP callbacks to avoid USB CDC mutex contention.
 __attribute__((format(printf, 2, 3)))
 inline void log_line(const char* tag, const char* fmt, ...) {
     if (!g_logs_enabled) return;
+    if (g_pre_log_hook) g_pre_log_hook(g_log_hook_ctx);
     const unsigned long long ms = static_cast<unsigned long long>(time_us_64() / 1000ULL);
     std::printf("[%8llu ms][%s] ", ms, tag);
     va_list args;
@@ -48,6 +53,7 @@ inline void log_line(const char* tag, const char* fmt, ...) {
     va_end(args);
     std::putchar('\n');
     std::fflush(stdout);
+    if (g_post_log_hook) g_post_log_hook(g_log_hook_ctx);
 }
 
 } // namespace logger
