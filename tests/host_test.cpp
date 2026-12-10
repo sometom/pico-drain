@@ -596,6 +596,24 @@ static void test_serial_cli() {
     assert(host_sim::g_ds3231_epoch == 1733600500ULL);
     g_wifi_connected = true;
 
+    // Verify Israel local time (IST/IDT) across winter and 2026 DST boundaries
+    char il_buf[32]{};
+    // 2026-03-26 23:59:59 UTC -> 2026-03-27 01:59:59 IST
+    assert(std::strcmp(logger::format_israel_time(1774569599ULL, il_buf, sizeof(il_buf)),
+                       "2026-03-27 01:59:59 IST") == 0);
+    // 2026-03-27 00:00:00 UTC -> 2026-03-27 03:00:00 IDT (spring forward)
+    assert(std::strcmp(logger::format_israel_time(1774569600ULL, il_buf, sizeof(il_buf)),
+                       "2026-03-27 03:00:00 IDT") == 0);
+    // 2026-10-24 22:59:59 UTC -> 2026-10-25 01:59:59 IDT
+    assert(std::strcmp(logger::format_israel_time(1792882799ULL, il_buf, sizeof(il_buf)),
+                       "2026-10-25 01:59:59 IDT") == 0);
+    // 2026-10-24 23:00:00 UTC -> 2026-10-25 01:00:00 IST (fall back)
+    assert(std::strcmp(logger::format_israel_time(1792882800ULL, il_buf, sizeof(il_buf)),
+                       "2026-10-25 01:00:00 IST") == 0);
+
+    // Exercise rtc, status, and data output with local Israel time
+    feed_cli(cli, "rtc\nstatus\n");
+
     // 5) ? <topic>, logs on/off, data clear CONFIRM, config clear
     feed_cli(cli, "? wifi\n?  api\nhelp   rtc\n");
     feed_cli(cli, "logs  on\n");
@@ -607,6 +625,7 @@ static void test_serial_cli() {
     rec[0] = 3;
     assert(storage.append(1733600000ULL, rec));
     assert(storage.pending_count() == 1);
+    feed_cli(cli, "data\n");
     feed_cli(cli, "data  clear\n");
     assert(storage.pending_count() == 1);
     feed_cli(cli, "data  clear  CONFIRM\n");
@@ -620,12 +639,83 @@ static void test_serial_cli() {
     g_serial_rx_queue.clear();
 }
 
+static void test_upload_retry_and_batching() {
+    std::memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
+    logger::error_flags_clear_all();
+    logger::pulse_counter_init();
+    host_sim::g_ds3231_present = true;
+    host_sim::g_ds3231_osf     = false;
+    host_sim::g_ds3231_epoch   = 1733700000ULL;
+    host_sim::g_time_us        = 5000000ULL;
+    g_sntp_online              = true;
+    g_network_epoch            = 1733700000ULL;
+    g_db_rows.clear();
+    g_batch_error_flags.clear();
+
+    logger::RuntimeConfig cfg;
+    cfg.init();
+    logger::FlashStorage storage;
+    storage.init();
+    logger::RtcManager rtc;
+    rtc.init();
+    logger::LoggerService service(rtc, storage, cfg);
+
+    // 1) Invalid/unreachable server: single interval upload fails, stores offline,
+    //    and leaves backlog_retry_allowed() == false (no 5s infinite retry loop).
+    g_api_online = false;
+    std::array<uint16_t, 16> c{};
+    c[0] = 4;
+    assert(!service.upload_data(c, host_sim::g_time_us));
+    assert(storage.pending_count() == 1);
+    assert(!service.backlog_retry_allowed());
+
+    // Store 2 more offline records (total 3 < 16).
+    c[0] = 5;
+    service.store_data(c, host_sim::g_time_us);
+    c[0] = 6;
+    service.store_data(c, host_sim::g_time_us);
+    assert(storage.pending_count() == 3);
+
+    // 2) Come back online: flush_pending_storage() pushes all 3 (< 16) in a single batch.
+    g_api_online = true;
+    const size_t drained_small = service.flush_pending_storage();
+    assert(drained_small == 3);
+    assert(storage.pending_count() == 0);
+    assert(!service.backlog_retry_allowed());
+    assert(g_db_rows.size() == 3);
+
+    // 3) Queue 20 (> 16) offline records: first flush drains 16 and keeps backlog_retry_allowed() == true.
+    for (uint16_t i = 0; i < 20; ++i) {
+        std::array<uint16_t, 16> r{};
+        r[1] = static_cast<uint16_t>(i + 1);
+        assert(storage.append(1733700100ULL + i * 60ULL, r));
+    }
+    assert(storage.pending_count() == 20);
+    assert(service.flush_pending_storage() == API_BATCH_SIZE);
+    assert(storage.pending_count() == 4);
+    assert(service.backlog_retry_allowed());
+
+    // 4) If the server drops mid-drain, the next batch fails and stops retrying immediately.
+    g_api_online = false;
+    assert(service.flush_pending_storage() == 0);
+    assert(storage.pending_count() == 4);
+    assert(!service.backlog_retry_allowed());
+
+    // 5) Once server returns, the remaining 4 (< 16) drain in one batch.
+    g_api_online = true;
+    assert(service.flush_pending_storage() == 4);
+    assert(storage.pending_count() == 0);
+    assert(!service.backlog_retry_allowed());
+    assert(g_db_rows.size() == 23);
+}
+
 int main() {
     test_pio_dma_debounce_16ch();
     test_runtime_config_and_url_parser();
     test_flash_soa_storage_and_wear_leveling();
     test_rtc_sync_and_logger_service();
     test_serial_cli();
+    test_upload_retry_and_batching();
     std::printf("ALL HOST TESTS PASSED (16ch PIO+DMA filter, error_flags bitmap, runtime Flash config, Flash SoA, conditional RTC sync, HTTPS upload, Serial CLI)\n");
     return 0;
 }

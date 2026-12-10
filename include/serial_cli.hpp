@@ -15,6 +15,8 @@
 
 namespace logger {
 
+const char* format_israel_time(uint64_t utc_epoch, char* buf, size_t cap);
+
 class SerialCli {
 public:
     SerialCli(RuntimeConfig& config,

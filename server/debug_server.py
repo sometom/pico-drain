@@ -16,15 +16,14 @@ import datetime
 import io
 import json
 import os
+import random
 import socket
-import sqlite3
 import sys
 import threading
 import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -180,78 +179,16 @@ def classify_timestamp(record_epoch: int, received_at: int) -> tuple[str, int]:
 
 
 class DebugStore:
-    def __init__(self, db_path: str) -> None:
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
-
-    def _init_schema(self) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS measurements (
-                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                    received_at   INTEGER NOT NULL,
-                    device_id     TEXT    NOT NULL,
-                    error_flags   INTEGER NOT NULL DEFAULT 0,
-                    timestamp     INTEGER NOT NULL,
-                    clock_status  TEXT    NOT NULL,
-                    drift_sec     INTEGER NOT NULL,
-                    counters_json TEXT    NOT NULL,
-                    total_pulses  INTEGER NOT NULL,
-                    UNIQUE(device_id, timestamp)
-                )
-                """
-            )
-            cols = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(measurements)").fetchall()
-            }
-            if "error_flags" not in cols:
-                self._conn.execute(
-                    """
-                    CREATE TABLE measurements_migrated (
-                        id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                        received_at   INTEGER NOT NULL,
-                        device_id     TEXT    NOT NULL,
-                        error_flags   INTEGER NOT NULL DEFAULT 0,
-                        timestamp     INTEGER NOT NULL,
-                        clock_status  TEXT    NOT NULL,
-                        drift_sec     INTEGER NOT NULL,
-                        counters_json TEXT    NOT NULL,
-                        total_pulses  INTEGER NOT NULL,
-                        UNIQUE(device_id, timestamp)
-                    )
-                    """
-                )
-                if "ds3231_status" in cols:
-                    self._conn.execute(
-                        """
-                        INSERT INTO measurements_migrated (
-                            id, received_at, device_id, error_flags, timestamp,
-                            clock_status, drift_sec, counters_json, total_pulses
-                        )
-                        SELECT
-                            id, received_at, device_id,
-                            CASE
-                                WHEN ds3231_status = 1 THEN 1
-                                WHEN ds3231_status = 2 THEN 2
-                                ELSE 0
-                            END,
-                            timestamp, clock_status, drift_sec, counters_json, total_pulses
-                        FROM measurements
-                        """
-                    )
-                self._conn.execute("DROP TABLE measurements")
-                self._conn.execute("ALTER TABLE measurements_migrated RENAME TO measurements")
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_measurements_device_ts ON measurements(device_id, received_at DESC)"
-            )
+        self._rows: list[dict[str, Any]] = []
+        self._seen: set[tuple[str, int]] = set()
+        self._next_id = 1
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            self._rows.clear()
+            self._seen.clear()
 
     def ingest_batch(
         self,
@@ -265,37 +202,35 @@ class DebugStore:
         deduplicated = 0
         clock_warnings = 0
 
-        with self._lock, self._conn:
+        with self._lock:
             for rec in records:
                 ts = int(rec["timestamp"])
                 counters = [int(c) for c in rec["counters"]]
                 clock_status, drift_sec = classify_timestamp(ts, now_sec)
                 if clock_status in ("epoch_invalid", "future_clock"):
                     clock_warnings += 1
-                total_pulses = sum(counters)
 
-                cur = self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO measurements (
-                        received_at, device_id, error_flags, timestamp,
-                        clock_status, drift_sec, counters_json, total_pulses
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        now_sec,
-                        device_id,
-                        error_flags,
-                        ts,
-                        clock_status,
-                        drift_sec,
-                        json.dumps(counters),
-                        total_pulses,
-                    ),
-                )
-                if cur.rowcount == 1:
-                    inserted += 1
-                else:
+                key = (device_id, ts)
+                if key in self._seen:
                     deduplicated += 1
+                    continue
+
+                self._seen.add(key)
+                self._rows.append(
+                    {
+                        "id": self._next_id,
+                        "received_at": now_sec,
+                        "device_id": device_id,
+                        "error_flags": error_flags,
+                        "timestamp": ts,
+                        "clock_status": clock_status,
+                        "drift_sec": drift_sec,
+                        "counters": counters,
+                        "total_pulses": sum(counters),
+                    }
+                )
+                self._next_id += 1
+                inserted += 1
 
         return {
             "ok": True,
@@ -310,97 +245,57 @@ class DebugStore:
     def query_dashboard(self, device_filter: str = "", limit: int = 200) -> dict[str, Any]:
         limit = max(1, min(int(limit), 1000))
         with self._lock:
-            dev_rows = self._conn.execute(
-                """
-                SELECT
-                    device_id,
-                    COUNT(*) AS record_count,
-                    SUM(total_pulses) AS total_pulses,
-                    MAX(received_at) AS last_seen,
-                    SUM(CASE WHEN clock_status = 'epoch_invalid' THEN 1 ELSE 0 END) AS invalid_epoch_count
-                FROM measurements
-                GROUP BY device_id
-                ORDER BY last_seen DESC, device_id ASC
-                """
-            ).fetchall()
+            dev_agg: dict[str, dict[str, Any]] = {}
+            for r in self._rows:
+                did = r["device_id"]
+                info = dev_agg.get(did)
+                if info is None:
+                    info = {
+                        "device_id": did,
+                        "record_count": 0,
+                        "total_pulses": 0,
+                        "last_seen": r["received_at"],
+                        "invalid_epoch_count": 0,
+                        "seen_mask": 0,
+                        "latest": r,
+                    }
+                    dev_agg[did] = info
+                info["record_count"] += 1
+                info["total_pulses"] += int(r["total_pulses"])
+                if r["received_at"] > info["last_seen"]:
+                    info["last_seen"] = r["received_at"]
+                if r["clock_status"] == "epoch_invalid":
+                    info["invalid_epoch_count"] += 1
+                info["seen_mask"] |= int(r["error_flags"])
+                info["latest"] = r
 
             devices = []
-            for d in dev_rows:
-                latest_row = self._conn.execute(
-                    """
-                    SELECT error_flags, timestamp, clock_status, drift_sec
-                    FROM measurements
-                    WHERE device_id = ?
-                    ORDER BY id DESC
-                    LIMIT 1
-                    """,
-                    (d["device_id"],),
-                ).fetchone()
-                flag_rows = self._conn.execute(
-                    "SELECT DISTINCT error_flags FROM measurements WHERE device_id = ?",
-                    (d["device_id"],),
-                ).fetchall()
-                seen_mask = 0
-                for fr in flag_rows:
-                    seen_mask |= int(fr["error_flags"])
-                last_flags = int(latest_row["error_flags"]) if latest_row else 0
+            for info in sorted(dev_agg.values(), key=lambda x: (-x["last_seen"], x["device_id"])):
+                latest = info["latest"]
+                last_flags = int(latest["error_flags"])
+                seen_mask = int(info["seen_mask"])
                 devices.append(
                     {
-                        "device_id": d["device_id"],
-                        "record_count": d["record_count"],
-                        "total_pulses": d["total_pulses"] or 0,
-                        "last_seen": d["last_seen"],
-                        "last_seen_utc": utc_iso(d["last_seen"]),
+                        "device_id": info["device_id"],
+                        "record_count": info["record_count"],
+                        "total_pulses": info["total_pulses"],
+                        "last_seen": info["last_seen"],
+                        "last_seen_utc": utc_iso(info["last_seen"]),
                         "last_error_flags": last_flags,
                         "last_error_text": format_error_flags_text(last_flags),
                         "last_error_decoded": decode_error_flags(last_flags),
                         "seen_error_mask": seen_mask,
                         "seen_error_text": format_error_flags_text(seen_mask),
                         "seen_error_decoded": decode_error_flags(seen_mask),
-                        "last_timestamp": latest_row["timestamp"] if latest_row else 0,
-                        "last_clock_status": latest_row["clock_status"] if latest_row else "nominal",
-                        "last_drift_sec": latest_row["drift_sec"] if latest_row else 0,
-                        "invalid_epoch_count": d["invalid_epoch_count"] or 0,
+                        "last_timestamp": int(latest["timestamp"]),
+                        "last_clock_status": latest["clock_status"],
+                        "last_drift_sec": int(latest["drift_sec"]),
+                        "invalid_epoch_count": info["invalid_epoch_count"],
                     }
                 )
 
-            if device_filter:
-                rec_rows = self._conn.execute(
-                    """
-                    SELECT id, received_at, device_id, error_flags, timestamp,
-                           clock_status, drift_sec, counters_json, total_pulses
-                    FROM measurements
-                    WHERE device_id = ?
-                    ORDER BY id DESC
-                    LIMIT ?
-                    """,
-                    (device_filter, limit),
-                ).fetchall()
-                all_rows = self._conn.execute(
-                    """
-                    SELECT error_flags, clock_status, counters_json, total_pulses
-                    FROM measurements
-                    WHERE device_id = ?
-                    """,
-                    (device_filter,),
-                ).fetchall()
-            else:
-                rec_rows = self._conn.execute(
-                    """
-                    SELECT id, received_at, device_id, error_flags, timestamp,
-                           clock_status, drift_sec, counters_json, total_pulses
-                    FROM measurements
-                    ORDER BY id DESC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
-                all_rows = self._conn.execute(
-                    """
-                    SELECT error_flags, clock_status, counters_json, total_pulses
-                    FROM measurements
-                    """
-                ).fetchall()
+            all_rows = [r for r in self._rows if not device_filter or r["device_id"] == device_filter]
+            rec_rows = list(reversed(all_rows[-limit:]))
 
         channel_totals = [0] * NUM_CHANNELS
         total_pulses = 0
@@ -408,7 +303,7 @@ class DebugStore:
         alert_record_count = 0
 
         for row in all_rows:
-            cnts = json.loads(row["counters_json"])
+            cnts = row["counters"]
             for i in range(min(NUM_CHANNELS, len(cnts))):
                 channel_totals[i] += int(cnts[i])
             total_pulses += int(row["total_pulses"])
@@ -434,7 +329,7 @@ class DebugStore:
                     "timestamp_utc": utc_iso(ts),
                     "clock_status": r["clock_status"],
                     "drift_sec": int(r["drift_sec"]),
-                    "counters": json.loads(r["counters_json"]),
+                    "counters": list(r["counters"]),
                     "total_pulses": int(r["total_pulses"]),
                 }
             )
@@ -454,26 +349,7 @@ class DebugStore:
 
     def export_csv(self, device_filter: str = "") -> str:
         with self._lock:
-            if device_filter:
-                rows = self._conn.execute(
-                    """
-                    SELECT id, received_at, device_id, error_flags, timestamp,
-                           clock_status, drift_sec, counters_json, total_pulses
-                    FROM measurements
-                    WHERE device_id = ?
-                    ORDER BY id ASC
-                    """,
-                    (device_filter,),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT id, received_at, device_id, error_flags, timestamp,
-                           clock_status, drift_sec, counters_json, total_pulses
-                    FROM measurements
-                    ORDER BY id ASC
-                    """
-                ).fetchall()
+            rows = [dict(r) for r in self._rows if not device_filter or r["device_id"] == device_filter]
 
         buf = io.StringIO()
         writer = csv.writer(buf)
@@ -494,7 +370,7 @@ class DebugStore:
             ]
         )
         for r in rows:
-            cnts = json.loads(r["counters_json"])
+            cnts = r["counters"]
             flags = int(r["error_flags"])
             padded = [cnts[i] if i < len(cnts) else 0 for i in range(NUM_CHANNELS)]
             writer.writerow(
@@ -516,8 +392,10 @@ class DebugStore:
         return buf.getvalue()
 
     def clear_all(self) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("DELETE FROM measurements")
+        with self._lock:
+            self._rows.clear()
+            self._seen.clear()
+            self._next_id = 1
 
 
 def validate_ingest_payload(data: Any) -> tuple[str, int, list[dict[str, Any]]]:
@@ -709,6 +587,29 @@ def make_handler(
                         ],
                         received_at=now_sec,
                     )
+                elif scenario == "random_with_epoch":
+                    rand_counts = [random.randint(0, 20) for _ in range(NUM_CHANNELS)]
+                    rand_flags = random.choice([0, 0, random.randint(1, 511)])
+                    rand_epoch = random.choice([
+                        random.randint(60, 86400),
+                        now_sec - random.randint(60, 14 * 86400),
+                        random.randint(PLAUSIBLE_MIN_EPOCH, now_sec + 300),
+                    ])
+                    res = store.ingest_batch(
+                        device_id="sim-pico-random",
+                        error_flags=rand_flags,
+                        records=[{"timestamp": rand_epoch, "counters": rand_counts}],
+                        received_at=now_sec,
+                    )
+                elif scenario == "random_no_epoch":
+                    rand_counts = [random.randint(0, 20) for _ in range(NUM_CHANNELS)]
+                    rand_flags = random.choice([0, 0, random.randint(1, 511)])
+                    res = store.ingest_batch(
+                        device_id="sim-pico-random-live",
+                        error_flags=rand_flags,
+                        records=[{"timestamp": now_sec, "counters": rand_counts}],
+                        received_at=now_sec,
+                    )
                 else:
                     res = store.ingest_batch(
                         device_id="sim-pico-field-01",
@@ -729,15 +630,913 @@ def make_handler(
     return DebugHandler
 
 
+INDEX_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lysimeter Telemetry Monitor</title>
+  <style>
+    :root {
+      --canvas: #f8fafc;
+      --surface: #ffffff;
+      --surface-muted: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-quiet: #64748b;
+      --accent: #2563eb;
+      --accent-alt: #0891b2;
+      --ok: #059669;
+      --warn: #d97706;
+      --err: #e11d48;
+      --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--canvas);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .mono {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Top Bar (3-zone single-row contract) */
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0 24px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+    }
+    .topbar-inner {
+      width: 100%;
+      max-width: 1440px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 32px;
+    }
+    .brand {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--text);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      overflow-x: auto;
+    }
+    .text-action {
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      padding: 6px 2px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-muted);
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: color 150ms cubic-bezier(0.16, 1, 0.3, 1), border-color 150ms;
+    }
+    .text-action:hover { color: var(--text); }
+    .text-action.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+    .text-action:focus-visible,
+    .btn-primary:focus-visible,
+    .btn-secondary:focus-visible,
+    select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .primary-zone {
+      display: flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: #ffffff;
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      padding: 7px 14px;
+      min-height: 36px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .btn-primary:hover { opacity: 0.92; }
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 14px;
+      min-height: 36px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 150ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .btn-secondary:hover { background: var(--surface-muted); }
+    .btn-compact {
+      padding: 5px 10px;
+      min-height: 30px;
+      font-size: 12px;
+    }
+
+    /* Vertical Full-Width Workspace */
+    .workspace {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 20px 24px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    @media (max-width: 780px) {
+      .topbar { padding: 0 16px; }
+      .topbar-inner { gap: 16px; }
+      .workspace { padding: 16px; }
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 18px;
+    }
+    .panel[hidden] { display: none; }
+    .panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .panel-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .panel-sub {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--text-quiet);
+    }
+
+    select.input {
+      min-height: 38px;
+      padding: 7px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+    }
+
+    /* Collapsible Setup & Fault Drawers */
+    .setup-grid {
+      display: grid;
+      grid-template-columns: auto minmax(280px, 1fr) auto;
+      gap: 16px;
+      align-items: end;
+    }
+    .setup-grid.no-iface {
+      grid-template-columns: minmax(280px, 1fr) auto;
+    }
+    @media (max-width: 860px) {
+      .setup-grid, .setup-grid.no-iface {
+        grid-template-columns: 1fr;
+        align-items: stretch;
+      }
+    }
+    .field-label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+    .cli-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .code-box {
+      flex: 1;
+      min-width: 0;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 11px;
+      font-size: 12.5px;
+      overflow-x: auto;
+      white-space: nowrap;
+      color: var(--text);
+    }
+    .auth-meta {
+      padding: 8px 0;
+      font-size: 13px;
+      white-space: nowrap;
+    }
+
+    /* Compact Filter & Live Clock Strip */
+    .utility-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 18px;
+    }
+    .utility-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .clock-readout {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .clock-label {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .clock-val {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .tone-ok { color: var(--ok); }
+    .tone-warn { color: var(--warn); }
+    .tone-err { color: var(--err); }
+    .tone-muted { color: var(--text-quiet); }
+
+    /* Single Test Scenario Control Strip */
+    .sim-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 18px;
+    }
+    .sim-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .feedback-line {
+      font-size: 12px;
+      color: var(--text-muted);
+      min-height: 18px;
+    }
+
+    /* Charts Grid */
+    .charts-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 1040px) {
+      .charts-grid { grid-template-columns: 1fr; }
+    }
+    .chart-wrap {
+      width: 100%;
+      overflow: hidden;
+    }
+    svg.telemetry-svg {
+      width: 100%;
+      height: 210px;
+      display: block;
+    }
+    .chart-readout {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--text-muted);
+      min-height: 18px;
+    }
+
+    /* Full-Width Ingestion Table */
+    .table-scroll {
+      overflow-x: auto;
+      border-top: 1px solid var(--border);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    th {
+      text-align: left;
+      font-weight: 600;
+      color: var(--text-muted);
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+      background: var(--surface-muted);
+    }
+    td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      white-space: nowrap;
+    }
+    tr:hover td { background: #f8fafc; }
+    .empty-state {
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">Lysimeter Telemetry Monitor</div>
+      <nav class="nav-actions" aria-label="Drawers">
+        <button id="btnToggleSetup" type="button" class="text-action" aria-expanded="false" aria-controls="setupDrawer">Pico Setup</button>
+      </nav>
+      <div class="primary-zone">
+        <button id="btnAutoRefresh" type="button" class="btn-primary">Auto-Refresh: On</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Collapsible Drawer: Pico 2 W USB Serial Setup -->
+    <section id="setupDrawer" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Pico 2 W USB Serial Setup</h2>
+          <p class="panel-sub">Run this command in the Pico USB serial console (115200 baud) so measurements push here over Wi-Fi.</p>
+        </div>
+        <button id="btnCloseSetup" type="button" class="btn-secondary btn-compact">Hide</button>
+      </div>
+
+      <div id="setupGrid" class="setup-grid no-iface">
+        <div id="ifaceSelectWrap" hidden>
+          <label class="field-label" for="ifaceSelect">Host LAN Interface</label>
+          <select id="ifaceSelect" class="input"></select>
+        </div>
+        <div>
+          <label class="field-label" for="cliSnippet">USB Serial Command</label>
+          <div class="cli-row">
+            <div id="cliSnippet" class="code-box mono">api set http://&lt;LAN_IP&gt;:8080/api</div>
+            <button id="btnCopyCli" type="button" class="btn-secondary btn-compact">Copy CLI</button>
+          </div>
+        </div>
+        <div>
+          <span class="field-label">Ingest Auth</span>
+          <div id="detAuthMode" class="auth-meta mono">Open (no token)</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Device Filter & Live Clock Strip -->
+    <section class="utility-bar" aria-label="Device filter and server clock">
+      <div class="utility-left">
+        <label class="clock-label" for="deviceSelect">Device:</label>
+        <select id="deviceSelect" class="input" aria-label="Filter by Device ID">
+          <option value="">All Devices</option>
+        </select>
+      </div>
+      <div class="clock-readout">
+        <span class="clock-label">Server UTC:</span>
+        <span id="detClockCombined" class="clock-val mono">—</span>
+        <button id="btnCopyEpoch" type="button" class="btn-secondary btn-compact">Copy Epoch</button>
+      </div>
+    </section>
+
+    <!-- Single Test Ingestion Control -->
+    <section class="sim-bar" aria-label="Debug payload simulator">
+      <div>
+        <strong>Test Ingestion Scenarios</strong>
+        <div id="statusFeedback" class="feedback-line">Ready</div>
+      </div>
+      <div class="sim-controls">
+        <select id="simScenario" class="input" aria-label="Simulation scenario">
+          <option value="nominal">Nominal Synced Interval (Flags 0)</option>
+          <option value="dead_battery_1970">Dead Battery + SNTP Fail + 1970 (Flags 5)</option>
+          <option value="watchdog_stuck_switch">Watchdog + Switch Stuck LOW (Flags 272)</option>
+          <option value="i2c_unreachable">DS3231 I2C Unreachable (Flags 2)</option>
+          <option value="backlog_recovery">3-Record Offline Backlog Batch</option>
+          <option value="random_with_epoch">Random Counters + Random Epoch</option>
+          <option value="random_no_epoch">Random Counters (Current Epoch)</option>
+        </select>
+        <button id="btnRunScenario" type="button" class="btn-secondary">Send Test Batch</button>
+      </div>
+    </section>
+
+    <!-- Charts Grid -->
+    <section class="charts-grid">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">16-Channel Cumulative Pulses</h2>
+            <p class="panel-sub">Hover any bar to inspect channel totals.</p>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <svg id="channelChart" class="telemetry-svg" viewBox="0 0 640 210" role="img" aria-label="16-channel cumulative pulses chart"></svg>
+          <div id="channelReadout" class="chart-readout mono">Ch 0–15 totals ready</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Recent Interval Pulse Totals</h2>
+            <p class="panel-sub">Amber/rose markers indicate active error_flags or invalid timestamps.</p>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <svg id="trendChart" class="telemetry-svg" viewBox="0 0 640 210" role="img" aria-label="Recent interval pulse trend chart"></svg>
+          <div id="trendReadout" class="chart-readout mono">Hover points for timestamp and flags</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Full-Width Ingested Intervals & Alert Diagnostics Table -->
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Ingested Intervals &amp; Alert Diagnostics</h2>
+          <p class="panel-sub">Newest records first across full container width.</p>
+        </div>
+      </div>
+      <div id="tableContainer" class="table-scroll"></div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const SEVERE_MASK = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8);
+
+      const state = {
+        autoRefresh: true,
+        selectedDevice: "",
+        selectedUrl: "",
+        lastData: null,
+        timer: null,
+        clockTimer: null,
+        serverOffsetMs: 0,
+        lastRenderedEpoch: -1,
+        currentEpochSec: 0,
+      };
+
+      const el = {
+        btnToggleSetup: document.getElementById("btnToggleSetup"),
+        btnCloseSetup: document.getElementById("btnCloseSetup"),
+        setupDrawer: document.getElementById("setupDrawer"),
+        setupGrid: document.getElementById("setupGrid"),
+        ifaceSelectWrap: document.getElementById("ifaceSelectWrap"),
+        ifaceSelect: document.getElementById("ifaceSelect"),
+        cliSnippet: document.getElementById("cliSnippet"),
+        btnCopyCli: document.getElementById("btnCopyCli"),
+        detAuthMode: document.getElementById("detAuthMode"),
+        detClockCombined: document.getElementById("detClockCombined"),
+        btnCopyEpoch: document.getElementById("btnCopyEpoch"),
+        deviceSelect: document.getElementById("deviceSelect"),
+        channelChart: document.getElementById("channelChart"),
+        channelReadout: document.getElementById("channelReadout"),
+        trendChart: document.getElementById("trendChart"),
+        trendReadout: document.getElementById("trendReadout"),
+        tableContainer: document.getElementById("tableContainer"),
+        statusFeedback: document.getElementById("statusFeedback"),
+        simScenario: document.getElementById("simScenario"),
+        btnAutoRefresh: document.getElementById("btnAutoRefresh"),
+        btnRunScenario: document.getElementById("btnRunScenario"),
+      };
+
+      function setDrawerOpen(drawer, toggleBtn, open) {
+        drawer.hidden = !open;
+        toggleBtn.classList.toggle("active", open);
+        toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      }
+
+      function flagsMeta(mask, decodedText) {
+        if (!mask) return { text: "● None (0)", cls: "tone-ok" };
+        const hex = `0x${mask.toString(16).toUpperCase().padStart(4, "0")}`;
+        const severe = (mask & SEVERE_MASK) !== 0;
+        return {
+          text: `${severe ? "✖" : "▲"} ${hex} · ${decodedText || mask}`,
+          cls: severe ? "tone-err" : "tone-warn",
+        };
+      }
+
+      function clockStatusMeta(status, driftSec) {
+        if (status === "epoch_invalid") return { text: "▲ 1970 / Unsynced", cls: "tone-err" };
+        if (status === "future_clock") return { text: "▲ Future Clock", cls: "tone-warn" };
+        if (status === "backlog_or_lag") return { text: `● Backlog (${driftSec}s ago)`, cls: "tone-muted" };
+        return { text: `● Nominal (${driftSec}s)`, cls: "tone-ok" };
+      }
+
+      function copyText(text, btn, defaultLabel, feedbackLabel) {
+        if (!text) return;
+        const done = () => {
+          btn.textContent = "Copied";
+          el.statusFeedback.textContent = `Copied ${feedbackLabel}: ${text}`;
+          setTimeout(() => { btn.textContent = defaultLabel; }, 1500);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done).catch(() => {});
+        }
+      }
+
+      function updateLiveClock() {
+        const epochSec = Math.floor((Date.now() + state.serverOffsetMs) / 1000);
+        if (epochSec === state.lastRenderedEpoch) return;
+        state.lastRenderedEpoch = epochSec;
+        state.currentEpochSec = epochSec;
+        const utcStr = `${new Date(epochSec * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC`;
+        el.detClockCombined.textContent = `${utcStr} (${epochSec})`;
+      }
+
+      function updateEndpointDisplay(serverInfo) {
+        if (!serverInfo) return;
+        const port = serverInfo.port || 8080;
+        const browserHost = window.location.hostname;
+        const isLoopback = !browserHost || browserHost === "localhost" || browserHost === "127.0.0.1" || browserHost === "::1";
+        const fallbackUrl = !isLoopback
+          ? `http://${browserHost}:${port}/api`
+          : (serverInfo.primary_ingest_url || `http://<LAN_IP>:${port}/api`);
+        const urls = Array.isArray(serverInfo.ingest_urls) && serverInfo.ingest_urls.length > 0
+          ? serverInfo.ingest_urls
+          : [fallbackUrl];
+
+        if (urls.length > 1) {
+          el.ifaceSelectWrap.hidden = false;
+          el.setupGrid.classList.remove("no-iface");
+          const current = state.selectedUrl && urls.includes(state.selectedUrl) ? state.selectedUrl : urls[0];
+          el.ifaceSelect.textContent = "";
+          urls.forEach((u) => {
+            const opt = document.createElement("option");
+            opt.value = u;
+            opt.textContent = u.replace(/^https?:\/\//, "").replace(/\/api$/, "");
+            el.ifaceSelect.appendChild(opt);
+          });
+          el.ifaceSelect.value = current;
+          state.selectedUrl = current;
+        } else {
+          el.ifaceSelectWrap.hidden = true;
+          el.setupGrid.classList.add("no-iface");
+          state.selectedUrl = urls[0];
+        }
+
+        el.cliSnippet.textContent = serverInfo.token_required
+          ? `api set ${state.selectedUrl} <TOKEN>`
+          : `api set ${state.selectedUrl}`;
+        el.detAuthMode.textContent = serverInfo.token_required ? "Bearer token required" : "Open (no token)";
+
+        if (typeof serverInfo.server_epoch === "number" && serverInfo.server_epoch > 0) {
+          const deltaMs = serverInfo.server_epoch * 1000 - Date.now();
+          state.serverOffsetMs = Math.abs(deltaMs) > 2000 ? deltaMs : 0;
+          updateLiveClock();
+        }
+      }
+
+      function svgEl(tag, attrs) {
+        const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (const [k, v] of Object.entries(attrs || {})) {
+          node.setAttribute(k, String(v));
+        }
+        return node;
+      }
+
+      function renderChannelChart(totals) {
+        const svg = el.channelChart;
+        svg.textContent = "";
+        const W = 640, H = 210, padL = 42, padR = 16, padT = 16, padB = 30;
+        const innerW = W - padL - padR;
+        const innerH = H - padT - padB;
+        const maxVal = Math.max(1, ...totals);
+
+        for (let g = 0; g <= 4; g++) {
+          const y = padT + (innerH * g) / 4;
+          svg.appendChild(svgEl("line", {
+            x1: padL, y1: y, x2: W - padR, y2: y,
+            stroke: "#e2e8f0", "stroke-width": 1
+          }));
+          const val = Math.round(maxVal * (1 - g / 4));
+          const lbl = svgEl("text", {
+            x: padL - 6, y: y + 4, "text-anchor": "end",
+            fill: "#64748b", "font-size": 10, "font-family": "var(--mono)"
+          });
+          lbl.textContent = String(val);
+          svg.appendChild(lbl);
+        }
+
+        const slotW = innerW / 16;
+        const barW = Math.max(10, slotW - 8);
+        totals.forEach((val, ch) => {
+          const h = (val / maxVal) * innerH;
+          const x = padL + ch * slotW + (slotW - barW) / 2;
+          const y = padT + innerH - h;
+          const bar = svgEl("rect", {
+            x, y, width: barW, height: Math.max(2, h),
+            rx: 2,
+            fill: val > 0 ? "#2563eb" : "#cbd5e1"
+          });
+          bar.addEventListener("mouseenter", () => {
+            el.channelReadout.textContent = `Ch ${ch}: ${val} total pulse(s)`;
+          });
+          svg.appendChild(bar);
+
+          const chTxt = svgEl("text", {
+            x: x + barW / 2, y: H - 10, "text-anchor": "middle",
+            fill: "#475569", "font-size": 10, "font-family": "var(--mono)"
+          });
+          chTxt.textContent = String(ch);
+          svg.appendChild(chTxt);
+        });
+      }
+
+      function renderTrendChart(records) {
+        const svg = el.trendChart;
+        svg.textContent = "";
+        const W = 640, H = 210, padL = 42, padR = 16, padT = 16, padB = 30;
+        const innerW = W - padL - padR;
+        const innerH = H - padT - padB;
+        const ordered = records.slice(0, 40).reverse();
+
+        if (ordered.length === 0) {
+          const txt = svgEl("text", {
+            x: W / 2, y: H / 2, "text-anchor": "middle",
+            fill: "#64748b", "font-size": 12
+          });
+          txt.textContent = "Waiting for incoming intervals...";
+          svg.appendChild(txt);
+          return;
+        }
+
+        const maxVal = Math.max(1, ...ordered.map((r) => r.total_pulses));
+        for (let g = 0; g <= 4; g++) {
+          const y = padT + (innerH * g) / 4;
+          svg.appendChild(svgEl("line", {
+            x1: padL, y1: y, x2: W - padR, y2: y,
+            stroke: "#e2e8f0", "stroke-width": 1
+          }));
+          const lbl = svgEl("text", {
+            x: padL - 6, y: y + 4, "text-anchor": "end",
+            fill: "#64748b", "font-size": 10, "font-family": "var(--mono)"
+          });
+          lbl.textContent = String(Math.round(maxVal * (1 - g / 4)));
+          svg.appendChild(lbl);
+        }
+
+        const pts = ordered.map((r, idx) => {
+          const x = ordered.length === 1
+            ? padL + innerW / 2
+            : padL + (idx / (ordered.length - 1)) * innerW;
+          const y = padT + innerH - (r.total_pulses / maxVal) * innerH;
+          return { x, y, r };
+        });
+
+        if (pts.length > 1) {
+          const d = pts.map((p, idx) => `${idx === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+          svg.appendChild(svgEl("path", {
+            d, fill: "none", stroke: "#0891b2", "stroke-width": 2
+          }));
+        }
+
+        pts.forEach(({ x, y, r }) => {
+          const hasClockWarn = r.clock_status === "epoch_invalid" || r.clock_status === "future_clock";
+          const hasSevere = (r.error_flags & SEVERE_MASK) !== 0;
+          const hasWarn = r.error_flags !== 0;
+          const color = hasClockWarn || hasSevere
+            ? "#e11d48"
+            : hasWarn
+              ? "#d97706"
+              : "#0891b2";
+
+          const dot = svgEl("circle", {
+            cx: x, cy: y, r: 4, fill: color, stroke: "#ffffff", "stroke-width": 1.5
+          });
+          dot.addEventListener("mouseenter", () => {
+            el.trendReadout.textContent = `${r.device_id} · epoch=${r.timestamp} (${r.timestamp_utc}) · ${r.total_pulses} pulses · flags=${r.error_flags} (${r.error_flags_text})`;
+          });
+          svg.appendChild(dot);
+        });
+      }
+
+      function renderTable(records) {
+        el.tableContainer.textContent = "";
+        if (!records || records.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "No intervals received yet. Open Pico Setup to configure your Pico 2 W or send a test batch.";
+          el.tableContainer.appendChild(empty);
+          return;
+        }
+
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        ["Received (UTC)", "Device ID", "Record Epoch", "Clock Check", "Error Flags", "Total", "Ch 0..15"].forEach((col) => {
+          const th = document.createElement("th");
+          th.textContent = col;
+          headRow.appendChild(th);
+        });
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        records.forEach((r) => {
+          const tr = document.createElement("tr");
+
+          const tdRecv = document.createElement("td");
+          tdRecv.className = "mono";
+          tdRecv.textContent = r.received_utc;
+          tr.appendChild(tdRecv);
+
+          const tdDev = document.createElement("td");
+          tdDev.className = "mono";
+          tdDev.textContent = r.device_id;
+          tr.appendChild(tdDev);
+
+          const tdTs = document.createElement("td");
+          tdTs.className = "mono";
+          tdTs.textContent = `${r.timestamp_utc} (${r.timestamp})`;
+          tr.appendChild(tdTs);
+
+          const cMeta = clockStatusMeta(r.clock_status, r.drift_sec);
+          const tdClk = document.createElement("td");
+          tdClk.className = `mono ${cMeta.cls}`;
+          tdClk.textContent = cMeta.text;
+          tr.appendChild(tdClk);
+
+          const fMeta = flagsMeta(r.error_flags, r.error_flags_text);
+          const tdFlags = document.createElement("td");
+          tdFlags.className = `mono ${fMeta.cls}`;
+          tdFlags.textContent = fMeta.text;
+          tr.appendChild(tdFlags);
+
+          const tdTot = document.createElement("td");
+          tdTot.className = "mono";
+          tdTot.textContent = String(r.total_pulses);
+          tr.appendChild(tdTot);
+
+          const tdCnt = document.createElement("td");
+          tdCnt.className = "mono";
+          tdCnt.textContent = r.counters.join(", ");
+          tr.appendChild(tdCnt);
+
+          tbody.appendChild(tr);
+        });
+
+        table.appendChild(tbody);
+        el.tableContainer.appendChild(table);
+      }
+
+      function renderMeta(data) {
+        const currentVal = state.selectedDevice;
+        el.deviceSelect.textContent = "";
+        const allOpt = document.createElement("option");
+        allOpt.value = "";
+        allOpt.textContent = `All Devices (${data.devices.length})`;
+        el.deviceSelect.appendChild(allOpt);
+
+        data.devices.forEach((d) => {
+          const opt = document.createElement("option");
+          opt.value = d.device_id;
+          opt.textContent = `${d.device_id} (${d.record_count})`;
+          el.deviceSelect.appendChild(opt);
+        });
+        el.deviceSelect.value = currentVal;
+        updateEndpointDisplay(data.server);
+      }
+
+      async function fetchRecords() {
+        try {
+          const q = state.selectedDevice
+            ? `?device_id=${encodeURIComponent(state.selectedDevice)}&limit=200`
+            : "?limit=200";
+          const res = await fetch(`/monitor/records${q}`, { cache: "no-store" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          state.lastData = data;
+
+          renderMeta(data);
+          renderChannelChart(data.channel_totals);
+          renderTrendChart(data.records);
+          renderTable(data.records);
+        } catch (err) {
+          el.statusFeedback.textContent = `Fetch error: ${err.message}`;
+        }
+      }
+
+      async function triggerSimulation(scenario) {
+        try {
+          const res = await fetch("/monitor/simulate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ scenario }),
+          });
+          const out = await res.json();
+          el.statusFeedback.textContent = `Simulated (${scenario}): inserted=${out.inserted}, error_flags=${out.error_flags} (${out.error_flags_label}), clock_warnings=${out.clock_warnings}`;
+          await fetchRecords();
+        } catch (err) {
+          el.statusFeedback.textContent = `Simulation error: ${err.message}`;
+        }
+      }
+
+      el.btnToggleSetup.addEventListener("click", () => {
+        setDrawerOpen(el.setupDrawer, el.btnToggleSetup, el.setupDrawer.hidden);
+      });
+      el.btnCloseSetup.addEventListener("click", () => {
+        setDrawerOpen(el.setupDrawer, el.btnToggleSetup, false);
+      });
+
+      el.ifaceSelect.addEventListener("change", () => {
+        state.selectedUrl = el.ifaceSelect.value;
+        const tokReq = state.lastData && state.lastData.server && state.lastData.server.token_required;
+        el.cliSnippet.textContent = tokReq
+          ? `api set ${state.selectedUrl} <TOKEN>`
+          : `api set ${state.selectedUrl}`;
+      });
+
+      el.btnCopyCli.addEventListener("click", () => {
+        copyText(el.cliSnippet.textContent, el.btnCopyCli, "Copy CLI", "CLI command");
+      });
+
+      el.btnCopyEpoch.addEventListener("click", () => {
+        copyText(String(state.currentEpochSec), el.btnCopyEpoch, "Copy Epoch", "Epoch");
+      });
+
+      el.deviceSelect.addEventListener("change", () => {
+        state.selectedDevice = el.deviceSelect.value;
+        fetchRecords();
+      });
+
+      el.btnAutoRefresh.addEventListener("click", () => {
+        state.autoRefresh = !state.autoRefresh;
+        el.btnAutoRefresh.textContent = state.autoRefresh ? "Auto-Refresh: On" : "Auto-Refresh: Off";
+        el.btnAutoRefresh.className = state.autoRefresh ? "btn-primary" : "btn-secondary";
+      });
+
+      el.btnRunScenario.addEventListener("click", () => triggerSimulation(el.simScenario.value));
+
+      updateLiveClock();
+      state.clockTimer = setInterval(updateLiveClock, 250);
+      fetchRecords();
+      state.timer = setInterval(() => {
+        if (state.autoRefresh) fetchRecords();
+      }, 3000);
+    })();
+  </script>
+</body>
+</html>
+"""
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Local debug HTTP ingestion server & Web UI for Pico 2 W logger")
+    parser = argparse.ArgumentParser(description="Single-file in-memory debug HTTP ingestion server & Web UI for Pico 2 W logger")
     parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
-    parser.add_argument(
-        "--db",
-        default=str(Path(__file__).resolve().parent / "debug_data.sqlite"),
-        help="SQLite file path (default: server/debug_data.sqlite)",
-    )
     parser.add_argument(
         "--token",
         default=os.environ.get("DEBUG_API_TOKEN", ""),
@@ -745,13 +1544,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    html_path = Path(__file__).resolve().parent / "index.html"
-    if not html_path.is_file():
-        print(f"Error: Web UI file not found at {html_path}", file=sys.stderr)
-        sys.exit(1)
-
-    html_bytes = html_path.read_bytes()
-    store = DebugStore(args.db)
+    html_bytes = INDEX_HTML.encode("utf-8")
+    store = DebugStore()
     handler_cls = make_handler(store, html_bytes, args.token, args.host, args.port)
     server = ThreadingHTTPServer((args.host, args.port), handler_cls)
 
@@ -761,7 +1555,7 @@ def main() -> None:
     print(f"Lysimeter Debug Server listening on http://{args.host}:{args.port}")
     print(f"  Pico API   : {primary_url} ({auth_mode})")
     print(f"  Web UI     : http://localhost:{args.port}/")
-    print(f"  SQLite DB  : {args.db}")
+    print("  Storage    : In-memory RAM")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

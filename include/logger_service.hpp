@@ -23,12 +23,14 @@ public:
     void store_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us);
 
     size_t flush_pending_storage();
+    bool backlog_retry_allowed() const { return backlog_retry_allowed_; }
     uint32_t current_error_flags() const;
 
 private:
     RtcManager&          rtc_;
     FlashStorage&        storage_;
     const RuntimeConfig& config_;
+    bool                 backlog_retry_allowed_ = false;
 };
 
 } // namespace logger

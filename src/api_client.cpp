@@ -186,7 +186,9 @@ struct altcp_tls_config* shared_tls_config() {
     return s_tls_cfg;
 }
 
-bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& out_status) {
+bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& out_status,
+                          char* out_err_body, size_t out_err_cap) {
+    if (out_err_body && out_err_cap > 0) out_err_body[0] = '\0';
     ip_addr_t server_ip{};
     if (!resolve_host(url.host, server_ip, API_HTTP_TIMEOUT_MS)) return false;
 
@@ -232,10 +234,21 @@ bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& ou
         return false;
     }
 
+    uint32_t err_hdr_seen_ms = 0;
     wait_until_or_timeout(
         [&]() {
-            return st.finished ||
-                   (st.status_code >= 200 && std::strstr(st.rx_buf, "\r\n\r\n") != nullptr);
+            if (st.finished) return true;
+            if (st.status_code >= 200 && std::strstr(st.rx_buf, "\r\n\r\n") != nullptr) {
+                if (st.status_code < 300) return true;
+                if (st.rx_len >= sizeof(st.rx_buf) - 1) return true;
+                const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+                if (err_hdr_seen_ms == 0) {
+                    err_hdr_seen_ms = now_ms;
+                } else if ((now_ms - err_hdr_seen_ms) >= 250) {
+                    return true;
+                }
+            }
+            return false;
         },
         API_HTTP_TIMEOUT_MS);
 
@@ -256,6 +269,22 @@ bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& ou
                  url.host,
                  static_cast<unsigned>(url.port));
         return false;
+    }
+    if (out_err_body && out_err_cap > 1) {
+        const char* sep = std::strstr(st.rx_buf, "\r\n\r\n");
+        if (sep) {
+            const char* body = sep + 4;
+            size_t out_pos = 0;
+            for (size_t i = 0; body[i] != '\0' && out_pos + 1 < out_err_cap; ++i) {
+                const unsigned char ch = static_cast<unsigned char>(body[i]);
+                if (ch >= 0x20 && ch < 0x7F) {
+                    out_err_body[out_pos++] = static_cast<char>(ch);
+                } else if (ch == '\r' || ch == '\n') {
+                    out_err_body[out_pos++] = ' ';
+                }
+            }
+            out_err_body[out_pos] = '\0';
+        }
     }
     out_status = st.status_code;
     return true;
@@ -370,9 +399,14 @@ bool api_upload_records(const MeasurementRecord* records,
     }
 
     int status = 0;
-    if (!perform_http_request(url, req, status)) return false;
+    char err_body[160]{};
+    if (!perform_http_request(url, req, status, err_body, sizeof(err_body))) return false;
     if (status < 200 || status >= 300) {
-        log_line("API", "POST %s returned HTTP %d", url.path, status);
+        if (err_body[0] != '\0') {
+            log_line("API", "POST %s returned HTTP %d: %s", url.path, status, err_body);
+        } else {
+            log_line("API", "POST %s returned HTTP %d", url.path, status);
+        }
         return false;
     }
     return true;

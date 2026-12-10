@@ -112,7 +112,7 @@ All uploads are sent as an HTTP/1.1 `POST` over TLS 1.2 (HTTPS, or HTTP if `http
    Start the server (all flags are optional):
    ```bash
    python3 server/debug_server.py
-   # Optional flags: --host <ip> --port <port> --db <sqlite_path> --token <bearer_token>
-   python3 server/debug_server.py --host 0.0.0.0 --port 8080 --db server/debug_data.sqlite --token my-secret
+   # Optional flags: --host <ip> --port <port> --token <bearer_token>
+   python3 server/debug_server.py --host 0.0.0.0 --port 8080 --token my-secret
    ```
    Open `http://localhost:8080/` in your browser, enter the detected LAN API URL shown in the Web UI into your Pico over USB serial, and monitor live 16-channel counts, decoded `error_flags` alerts, simulated test scenarios, and CSV exports.

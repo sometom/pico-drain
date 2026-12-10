@@ -39,8 +39,7 @@ void LoggerService::store_data(const std::array<uint16_t, NUM_CHANNELS>& arr, ui
      *    multi-day outages at minimum storage size (40 bytes per record).
      */
     const uint64_t epoch_ts = rtc_.sample_epoch();
-    const bool ok = storage_.append(epoch_ts, arr);
-    if (ok) {
+    if (storage_.append(epoch_ts, arr)) {
         log_line("STORE", "Saved offline record epoch=%llu (pending=%lu/%lu)",
                  static_cast<unsigned long long>(epoch_ts),
                  static_cast<unsigned long>(storage_.pending_count()),
@@ -81,9 +80,18 @@ bool LoggerService::upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, u
     const MeasurementRecord rec{record_epoch, arr};
     if (!api_upload_records(&rec, 1, config_.device_id(), flags,
                             config_.push_url(), config_.api_token())) {
+        backlog_retry_allowed_ = false;
         log_line("UPLOAD", "Upload failed for epoch=%llu; storing offline",
                  static_cast<unsigned long long>(record_epoch));
-        store_data(arr, capture_uptime_us);
+        if (storage_.append(record_epoch, arr)) {
+            log_line("STORE", "Saved offline record epoch=%llu (pending=%lu/%lu)",
+                     static_cast<unsigned long long>(record_epoch),
+                     static_cast<unsigned long>(storage_.pending_count()),
+                     static_cast<unsigned long>(STORAGE_CAPACITY));
+        } else {
+            log_line("STORE", "Flash storage full; dropped record epoch=%llu",
+                     static_cast<unsigned long long>(record_epoch));
+        }
         return false;
     }
 
@@ -92,7 +100,11 @@ bool LoggerService::upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, u
              static_cast<unsigned long long>(record_epoch),
              static_cast<unsigned long>(flags));
 
-    flush_pending_storage();
+    if (storage_.pending_count() > 0) {
+        flush_pending_storage();
+    } else {
+        backlog_retry_allowed_ = false;
+    }
     return true;
 }
 
@@ -101,7 +113,10 @@ size_t LoggerService::flush_pending_storage() {
     MeasurementRecord records[API_BATCH_SIZE]{};
 
     const size_t count = storage_.peek_batch(batch_recs, API_BATCH_SIZE);
-    if (count == 0) return 0;
+    if (count == 0) {
+        backlog_retry_allowed_ = false;
+        return 0;
+    }
 
     watchdog_update();
     for (size_t i = 0; i < count; ++i) {
@@ -115,11 +130,13 @@ size_t LoggerService::flush_pending_storage() {
         for (size_t i = 0; i < count; ++i) {
             storage_.mark_deleted(batch_recs[i].slot_index);
         }
+        backlog_retry_allowed_ = (storage_.pending_count() > 0);
         log_line("BATCH", "Drained %zu backlog record(s) (remaining=%lu)",
                  count, static_cast<unsigned long>(storage_.pending_count()));
         return count;
     }
 
+    backlog_retry_allowed_ = false;
     log_line("BATCH", "Batch upload failed (%zu record(s) kept in Flash)", count);
     return 0;
 }

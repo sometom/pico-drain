@@ -45,8 +45,8 @@ __attribute__((format(printf, 2, 3)))
 inline void log_line(const char* tag, const char* fmt, ...) {
     if (!g_logs_enabled) return;
     if (g_pre_log_hook) g_pre_log_hook(g_log_hook_ctx);
-    const unsigned long long ms = static_cast<unsigned long long>(time_us_64() / 1000ULL);
-    std::printf("[%8llu ms][%s] ", ms, tag);
+    const unsigned long long tenths = static_cast<unsigned long long>(time_us_64() / 100000ULL);
+    std::printf("[%6llu.%llu s][%s] ", tenths / 10ULL, tenths % 10ULL, tag);
     va_list args;
     va_start(args, fmt);
     std::vprintf(fmt, args);

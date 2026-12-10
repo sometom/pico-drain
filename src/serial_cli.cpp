@@ -81,7 +81,76 @@ const char* mask_secret(const char* s) {
     return (s && s[0] != '\0') ? "********" : "<empty>";
 }
 
+int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= (m <= 2);
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? static_cast<unsigned>(-3) : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+void civil_from_days(int64_t z, int& out_y, unsigned& out_m, unsigned& out_d) {
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const int64_t y = static_cast<int64_t>(yoe) + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    out_d = doy - (153 * mp + 2) / 5 + 1;
+    out_m = mp + (mp < 10 ? 3 : static_cast<unsigned>(-9));
+    out_y = static_cast<int>(y + (out_m <= 2));
+}
+
+int weekday_sun0(int64_t days_since_epoch) {
+    const int64_t w = (days_since_epoch + 4) % 7;
+    return static_cast<int>(w < 0 ? w + 7 : w);
+}
+
+bool is_israel_dst_utc(uint64_t utc_epoch) {
+    const int64_t utc_days = static_cast<int64_t>(utc_epoch / 86400ULL);
+    int year = 0;
+    unsigned month = 0, day = 0;
+    civil_from_days(utc_days, year, month, day);
+    if (year < 2013) return false;
+
+    // Israel DST: starts 02:00 IST (00:00 UTC) Friday before last Sunday of March;
+    // ends 02:00 IDT (23:00 UTC Saturday) before last Sunday of October.
+    const int64_t mar31_days = days_from_civil(year, 3, 31);
+    const int start_day_mar = (31 - weekday_sun0(mar31_days)) - 2;
+    const int64_t dst_start_utc =
+        days_from_civil(year, 3, static_cast<unsigned>(start_day_mar)) * 86400LL;
+
+    const int64_t oct31_days = days_from_civil(year, 10, 31);
+    const int last_sun_oct = 31 - weekday_sun0(oct31_days);
+    const int64_t dst_end_utc =
+        days_from_civil(year, 10, static_cast<unsigned>(last_sun_oct)) * 86400LL - 3600LL;
+
+    const int64_t t = static_cast<int64_t>(utc_epoch);
+    return t >= dst_start_utc && t < dst_end_utc;
+}
+
 } // namespace
+
+const char* format_israel_time(uint64_t utc_epoch, char* buf, size_t cap) {
+    if (!buf || cap == 0) return "";
+    const bool dst = is_israel_dst_utc(utc_epoch);
+    const uint64_t local_epoch = utc_epoch + (dst ? 10800ULL : 7200ULL);
+    const int64_t local_days = static_cast<int64_t>(local_epoch / 86400ULL);
+    const uint32_t rem = static_cast<uint32_t>(local_epoch % 86400ULL);
+
+    int y = 0;
+    unsigned m = 0, d = 0;
+    civil_from_days(local_days, y, m, d);
+    const unsigned hh = static_cast<unsigned>(rem / 3600U);
+    const unsigned mm = static_cast<unsigned>((rem % 3600U) / 60U);
+    const unsigned ss = static_cast<unsigned>(rem % 60U);
+
+    std::snprintf(buf, cap, "%04d-%02u-%02u %02u:%02u:%02u %s",
+                  y, m, d, hh, mm, ss, dst ? "IDT" : "IST");
+    return buf;
+}
 
 SerialCli::~SerialCli() {
     if (g_log_hook_ctx == this) {
@@ -488,17 +557,22 @@ void SerialCli::handle_line(char* raw_line) {
                     bool ds_osf = false;
                     const bool ds_ok = rtc_.read_ds3231_raw(ds_epoch, ds_osf);
                     const uint64_t aon_epoch = rtc_.read_aon_epoch();
+                    char il_buf[32];
+                    format_israel_time(epoch, il_buf, sizeof(il_buf));
                     if (ds_ok && !ds_osf) {
-                        std::printf("RTC sync SUCCESS: SNTP epoch=%llu (DS3231=%llu, AON=%llu).\n",
+                        std::printf("RTC sync SUCCESS: SNTP epoch=%llu (%s) (DS3231=%llu, AON=%llu).\n",
                                     static_cast<unsigned long long>(epoch),
+                                    il_buf,
                                     static_cast<unsigned long long>(ds_epoch),
                                     static_cast<unsigned long long>(aon_epoch));
                     } else if (ds_ok && ds_osf) {
-                        std::printf("RTC sync FAILED: SNTP epoch=%llu received, but DS3231 write failed (OSF still set).\n",
-                                    static_cast<unsigned long long>(epoch));
-                    } else {
-                        std::printf("RTC sync SUCCESS (AON only): SNTP epoch=%llu (AON=%llu; DS3231 not responding on I2C0).\n",
+                        std::printf("RTC sync FAILED: SNTP epoch=%llu (%s) received, but DS3231 write failed (OSF still set).\n",
                                     static_cast<unsigned long long>(epoch),
+                                    il_buf);
+                    } else {
+                        std::printf("RTC sync SUCCESS (AON only): SNTP epoch=%llu (%s) (AON=%llu; DS3231 not responding on I2C0).\n",
+                                    static_cast<unsigned long long>(epoch),
+                                    il_buf,
                                     static_cast<unsigned long long>(aon_epoch));
                     }
                 }
@@ -510,8 +584,10 @@ void SerialCli::handle_line(char* raw_line) {
                 !rtc_.set_manual_epoch(epoch)) {
                 std::printf("Error: Epoch must be a positive integer > 0 (e.g. 'rtc set 1733501000').\n");
             } else {
-                std::printf("DS3231 & AON manually set to epoch=%llu.\n",
-                            static_cast<unsigned long long>(epoch));
+                char il_buf[32];
+                std::printf("DS3231 & AON manually set to epoch=%llu (%s).\n",
+                            static_cast<unsigned long long>(epoch),
+                            format_israel_time(epoch, il_buf, sizeof(il_buf)));
             }
         } else {
             std::printf("Error: Usage 'rtc', 'rtc sync', or 'rtc set <epoch>'.\n");
@@ -762,11 +838,14 @@ void SerialCli::print_status() const {
     pulse_counter_peek(live);
     char counts_buf[96];
     char flags_buf[128];
+    char il_buf[32];
     const uint32_t flags = service_.current_error_flags();
+    const uint64_t rtc_epoch = rtc_.sample_epoch();
 
     std::printf(
         "=== Logger Status ===\n"
         "  Device / Int : %s | %lu s\n"
+        "  Israel Time  : %s (epoch=%llu)\n"
         "  Uptime       : %llu s\n"
         "  Wi-Fi        : %s (SSID=%s)\n"
         "  Push URL     : %s\n"
@@ -777,6 +856,8 @@ void SerialCli::print_status() const {
         "  Live Counts  : %s\n",
         config_.device_id(),
         static_cast<unsigned long>(config_.interval_seconds()),
+        format_israel_time(rtc_epoch, il_buf, sizeof(il_buf)),
+        static_cast<unsigned long long>(rtc_epoch),
         static_cast<unsigned long long>(time_us_64() / 1000000ULL),
         wifi_.state_name(),
         config_.wifi_ssid(),
@@ -803,11 +884,13 @@ void SerialCli::print_data(size_t limit) const {
 
     StoredRecord recs[32]{};
     char counts_buf[96];
+    char il_buf[32];
     const size_t n = storage_.peek_batch(recs, (limit > 32) ? 32 : limit);
     for (size_t i = 0; i < n; ++i) {
-        std::printf("  slot=%5lu epoch=%llu ch=[%s]\n",
+        std::printf("  slot=%5lu epoch=%llu (%s) ch=[%s]\n",
                     static_cast<unsigned long>(recs[i].slot_index),
                     static_cast<unsigned long long>(recs[i].timestamp),
+                    format_israel_time(recs[i].timestamp, il_buf, sizeof(il_buf)),
                     format_counters(recs[i].counters, counts_buf, sizeof(counts_buf)));
     }
     if (pending > n) {
@@ -822,19 +905,23 @@ void SerialCli::print_rtc() const {
     const bool ds_ok = rtc_.read_ds3231_raw(ds_epoch, ds_osf);
     const Ds3231Status ds_st = rtc_.ds3231_status();
     const uint64_t aon_epoch = rtc_.read_aon_epoch();
+    char ds_il[32];
+    char aon_il[32];
 
     std::printf("=== Clock & RTC Diagnostics ===\n");
     if (ds_ok) {
-        std::printf("  DS3231 (I2C0) : epoch=%llu | OSF=%s | status=%u\n",
+        std::printf("  DS3231 (I2C0) : epoch=%llu (%s) | OSF=%s | status=%u\n",
                     static_cast<unsigned long long>(ds_epoch),
+                    format_israel_time(ds_epoch, ds_il, sizeof(ds_il)),
                     ds_osf ? "SET (battery lost power)" : "ok",
                     static_cast<unsigned>(ds_st));
     } else {
         std::printf("  DS3231 (I2C0) : NOT RESPONDING (using AON fallback | status=%u)\n",
                     static_cast<unsigned>(ds_st));
     }
-    std::printf("  Internal AON  : epoch=%llu\n",
-                static_cast<unsigned long long>(aon_epoch));
+    std::printf("  Internal AON  : epoch=%llu (%s)\n",
+                static_cast<unsigned long long>(aon_epoch),
+                format_israel_time(aon_epoch, aon_il, sizeof(aon_il)));
 }
 
 } // namespace logger

@@ -71,6 +71,7 @@ int main() {
     logger::IntervalSnapshot snap{};
     uint32_t last_backlog_attempt_ms = 0;
     bool c1_stall_logged = false;
+    bool prev_online = false;
 
     while (true) {
         const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
@@ -87,6 +88,7 @@ int main() {
         cli.poll();
         wifi.poll();
 
+        bool attempted_upload_this_tick = false;
         while (logger::pulse_counter_pop_snapshot(snap)) {
             watchdog_update();
             wifi.poll();
@@ -99,17 +101,25 @@ int main() {
                 logger::format_counters(snap.counters, counts_buf, sizeof(counts_buf)));
             if (online) {
                 service.upload_data(snap.counters, snap.capture_uptime_us);
+                attempted_upload_this_tick = true;
+                last_backlog_attempt_ms = to_ms_since_boot(get_absolute_time());
             } else {
                 service.store_data(snap.counters, snap.capture_uptime_us);
             }
         }
 
-        if (wifi.is_connected() && (now_ms - last_backlog_attempt_ms) >= 5000) {
-            last_backlog_attempt_ms = now_ms;
+        const bool online_now = wifi.is_connected();
+        if (online_now && !prev_online && !attempted_upload_this_tick && storage.pending_count() > 0) {
+            service.flush_pending_storage();
+            last_backlog_attempt_ms = to_ms_since_boot(get_absolute_time());
+        } else if (online_now && service.backlog_retry_allowed() &&
+                   (now_ms - last_backlog_attempt_ms) >= 5000) {
             if (storage.pending_count() > 0) {
                 service.flush_pending_storage();
             }
+            last_backlog_attempt_ms = to_ms_since_boot(get_absolute_time());
         }
+        prev_online = online_now;
 
         sleep_ms(20);
     }

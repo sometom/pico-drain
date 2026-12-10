@@ -247,11 +247,14 @@ void RtcManager::sync_from_network(uint64_t network_epoch) const {
         large_drift = true;
     }
     if (!ds_ok || osf || abs_diff_u64(ds_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
-        if (!ds3231_write_epoch(network_epoch)) {
+        bool ds_written = ds3231_write_epoch(network_epoch);
+        if (!ds_written) {
             recover_i2c_bus();
-            ds3231_write_epoch(network_epoch);
+            ds_written = ds3231_write_epoch(network_epoch);
         }
-        updated = true;
+        if (ds_written) {
+            updated = true;
+        }
     }
 #endif
 
