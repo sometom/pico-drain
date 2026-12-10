@@ -833,7 +833,8 @@ void SerialCli::print_wifi_state() const {
 
 void SerialCli::print_status() const {
     const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-    const uint32_t c1_age = now_ms - pulse_counter_core1_heartbeat_ms();
+    const int32_t c1_age_signed = static_cast<int32_t>(now_ms - pulse_counter_core1_heartbeat_ms());
+    const uint32_t c1_age = (c1_age_signed > 0) ? static_cast<uint32_t>(c1_age_signed) : 0u;
     std::array<uint16_t, NUM_CHANNELS> live{};
     pulse_counter_peek(live);
     char counts_buf[96];
@@ -882,16 +883,15 @@ void SerialCli::print_data(size_t limit) const {
         return;
     }
 
-    StoredRecord recs[32]{};
     char counts_buf[96];
     char il_buf[32];
-    const size_t n = storage_.peek_batch(recs, (limit > 32) ? 32 : limit);
+    const size_t n = storage_.peek_batch(print_recs_, (limit > 32) ? 32 : limit);
     for (size_t i = 0; i < n; ++i) {
         std::printf("  slot=%5lu epoch=%llu (%s) ch=[%s]\n",
-                    static_cast<unsigned long>(recs[i].slot_index),
-                    static_cast<unsigned long long>(recs[i].timestamp),
-                    format_israel_time(recs[i].timestamp, il_buf, sizeof(il_buf)),
-                    format_counters(recs[i].counters, counts_buf, sizeof(counts_buf)));
+                    static_cast<unsigned long>(print_recs_[i].slot_index),
+                    static_cast<unsigned long long>(print_recs_[i].timestamp),
+                    format_israel_time(print_recs_[i].timestamp, il_buf, sizeof(il_buf)),
+                    format_counters(print_recs_[i].counters, counts_buf, sizeof(counts_buf)));
     }
     if (pending > n) {
         std::printf("  ... (%lu more queued; run 'data 32' to show more)\n",

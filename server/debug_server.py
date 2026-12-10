@@ -1036,13 +1036,14 @@ INDEX_HTML = r"""<!doctype html>
       </div>
     </section>
 
-    <!-- Device Filter & Live Clock Strip -->
+    <!-- Device Filter, API Setup Copy & Live Clock Strip -->
     <section class="utility-bar" aria-label="Device filter and server clock">
       <div class="utility-left">
         <label class="clock-label" for="deviceSelect">Device:</label>
         <select id="deviceSelect" class="input" aria-label="Filter by Device ID">
           <option value="">All Devices</option>
         </select>
+        <button id="btnCopyApiQuick" type="button" class="btn-secondary btn-compact" title="api set http://&lt;LAN_IP&gt;:8080/api">Copy api set</button>
       </div>
       <div class="clock-readout">
         <span class="clock-label">Server UTC:</span>
@@ -1137,6 +1138,7 @@ INDEX_HTML = r"""<!doctype html>
         ifaceSelect: document.getElementById("ifaceSelect"),
         cliSnippet: document.getElementById("cliSnippet"),
         btnCopyCli: document.getElementById("btnCopyCli"),
+        btnCopyApiQuick: document.getElementById("btnCopyApiQuick"),
         detAuthMode: document.getElementById("detAuthMode"),
         detClockCombined: document.getElementById("detClockCombined"),
         btnCopyEpoch: document.getElementById("btnCopyEpoch"),
@@ -1182,8 +1184,24 @@ INDEX_HTML = r"""<!doctype html>
           el.statusFeedback.textContent = `Copied ${feedbackLabel}: ${text}`;
           setTimeout(() => { btn.textContent = defaultLabel; }, 1500);
         };
+        const fallbackCopy = () => {
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand("copy");
+            document.body.removeChild(ta);
+            if (ok) done();
+          } catch (_) {}
+        };
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(done).catch(() => {});
+          navigator.clipboard.writeText(text).then(done).catch(fallbackCopy);
+        } else {
+          fallbackCopy();
         }
       }
 
@@ -1227,9 +1245,11 @@ INDEX_HTML = r"""<!doctype html>
           state.selectedUrl = urls[0];
         }
 
-        el.cliSnippet.textContent = serverInfo.token_required
+        const cmd = serverInfo.token_required
           ? `api set ${state.selectedUrl} <TOKEN>`
           : `api set ${state.selectedUrl}`;
+        el.cliSnippet.textContent = cmd;
+        el.btnCopyApiQuick.title = cmd;
         el.detAuthMode.textContent = serverInfo.token_required ? "Bearer token required" : "Open (no token)";
 
         if (typeof serverInfo.server_epoch === "number" && serverInfo.server_epoch > 0) {
@@ -1494,13 +1514,19 @@ INDEX_HTML = r"""<!doctype html>
       el.ifaceSelect.addEventListener("change", () => {
         state.selectedUrl = el.ifaceSelect.value;
         const tokReq = state.lastData && state.lastData.server && state.lastData.server.token_required;
-        el.cliSnippet.textContent = tokReq
+        const cmd = tokReq
           ? `api set ${state.selectedUrl} <TOKEN>`
           : `api set ${state.selectedUrl}`;
+        el.cliSnippet.textContent = cmd;
+        el.btnCopyApiQuick.title = cmd;
       });
 
       el.btnCopyCli.addEventListener("click", () => {
         copyText(el.cliSnippet.textContent, el.btnCopyCli, "Copy CLI", "CLI command");
+      });
+
+      el.btnCopyApiQuick.addEventListener("click", () => {
+        copyText(el.cliSnippet.textContent, el.btnCopyApiQuick, "Copy api set", "CLI command");
       });
 
       el.btnCopyEpoch.addEventListener("click", () => {

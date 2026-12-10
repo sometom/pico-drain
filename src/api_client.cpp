@@ -192,7 +192,8 @@ bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& ou
     ip_addr_t server_ip{};
     if (!resolve_host(url.host, server_ip, API_HTTP_TIMEOUT_MS)) return false;
 
-    HttpTxState st{};
+    static HttpTxState st{};
+    st = HttpTxState{};
     st.request = raw_request;
     st.request_len = std::strlen(raw_request);
 
@@ -260,6 +261,7 @@ bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& ou
         if (altcp_close(st.pcb) != ERR_OK) {
             altcp_abort(st.pcb);
         }
+        st.pcb = nullptr;
     }
     cyw43_arch_lwip_end();
 
@@ -336,14 +338,15 @@ bool api_upload_records(const MeasurementRecord* records,
                         const char* auth_token) {
     if (count == 0 || !records) return true;
 
-    ParsedUrl url{};
+    static ParsedUrl url{};
+    url = ParsedUrl{};
     if (!parse_url(push_url, url)) {
         log_line("API", "Invalid push URL configured");
         return false;
     }
 
     const char* active_id = (device_id && device_id[0] != '\0') ? device_id : API_DEVICE_ID;
-    char body[2176];
+    static char body[2176];
     int pos = std::snprintf(
         body, sizeof(body),
         "{\"device_id\":\"%s\",\"error_flags\":%lu,\"records\":[",
@@ -369,19 +372,20 @@ bool api_upload_records(const MeasurementRecord* records,
     if (pos <= 0 || static_cast<size_t>(pos) >= sizeof(body)) return false;
 
     const bool default_port = (url.use_tls && url.port == 443) || (!url.use_tls && url.port == 80);
-    char host_hdr[144];
+    static char host_hdr[144];
     if (default_port) {
         std::snprintf(host_hdr, sizeof(host_hdr), "%s", url.host);
     } else {
         std::snprintf(host_hdr, sizeof(host_hdr), "%s:%u", url.host, static_cast<unsigned>(url.port));
     }
 
-    char auth_hdr[192]{};
+    static char auth_hdr[192];
+    auth_hdr[0] = '\0';
     if (auth_token && auth_token[0] != '\0') {
         std::snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s\r\n", auth_token);
     }
 
-    char req[2688];
+    static char req[2688];
     const int n = std::snprintf(
         req, sizeof(req),
         "POST %s HTTP/1.1\r\n"
@@ -399,7 +403,7 @@ bool api_upload_records(const MeasurementRecord* records,
     }
 
     int status = 0;
-    char err_body[160]{};
+    static char err_body[160];
     if (!perform_http_request(url, req, status, err_body, sizeof(err_body))) return false;
     if (status < 200 || status >= 300) {
         if (err_body[0] != '\0') {

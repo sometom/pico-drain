@@ -109,10 +109,7 @@ bool LoggerService::upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, u
 }
 
 size_t LoggerService::flush_pending_storage() {
-    StoredRecord batch_recs[API_BATCH_SIZE]{};
-    MeasurementRecord records[API_BATCH_SIZE]{};
-
-    const size_t count = storage_.peek_batch(batch_recs, API_BATCH_SIZE);
+    const size_t count = storage_.peek_batch(batch_recs_, API_BATCH_SIZE);
     if (count == 0) {
         backlog_retry_allowed_ = false;
         return 0;
@@ -120,15 +117,15 @@ size_t LoggerService::flush_pending_storage() {
 
     watchdog_update();
     for (size_t i = 0; i < count; ++i) {
-        records[i] = {batch_recs[i].timestamp, batch_recs[i].counters};
+        records_[i] = {batch_recs_[i].timestamp, batch_recs_[i].counters};
     }
 
     const uint32_t flags = current_error_flags();
-    if (api_upload_records(records, count, config_.device_id(), flags,
+    if (api_upload_records(records_, count, config_.device_id(), flags,
                            config_.push_url(), config_.api_token())) {
         error_flags_clear_all();
         for (size_t i = 0; i < count; ++i) {
-            storage_.mark_deleted(batch_recs[i].slot_index);
+            storage_.mark_deleted(batch_recs_[i].slot_index);
         }
         backlog_retry_allowed_ = (storage_.pending_count() > 0);
         log_line("BATCH", "Drained %zu backlog record(s) (remaining=%lu)",

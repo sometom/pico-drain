@@ -33,6 +33,11 @@ target_compile_options(drainage_logger PRIVATE
     -Wall -Wextra -Werror=return-type
 )
 
+target_compile_definitions(drainage_logger PRIVATE
+    PICO_STACK_SIZE=0x1000
+    PICO_CORE1_STACK_SIZE=0x1000
+)
+
 target_link_libraries(drainage_logger
     pico_stdlib
     pico_multicore

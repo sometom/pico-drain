@@ -32,7 +32,7 @@ int main() {
         logger::log_line("BOOT", "Recovered via hardware watchdog reset (count=%lu)",
                          static_cast<unsigned long>(watchdog_hw->scratch[1]));
     }
-    logger::RuntimeConfig config;
+    static logger::RuntimeConfig config;
     config.init();
     logger::log_line("BOOT", "Lysimeter logger starting (%zu ch, interval=%lu s, debounce=%lu ms)",
                      logger::NUM_CHANNELS,
@@ -44,17 +44,17 @@ int main() {
                      config.wifi_ssid(),
                      config.push_url());
 
-    logger::FlashStorage storage;
+    static logger::FlashStorage storage;
     storage.init();
     logger::log_line("STORAGE", "Flash SoA ready (pending=%lu/%lu, tail=%lu)",
                      static_cast<unsigned long>(storage.pending_count()),
                      static_cast<unsigned long>(logger::STORAGE_CAPACITY),
                      static_cast<unsigned long>(storage.tail_index()));
 
-    logger::RtcManager rtc;
+    static logger::RtcManager rtc;
     rtc.init();
 
-    logger::WifiManager wifi;
+    static logger::WifiManager wifi;
     wifi.init(&config);
 
     logger::pulse_counter_init();
@@ -65,10 +65,10 @@ int main() {
     logger::log_line("BOOT", "Core 1 PIO+DMA active; watchdog armed (%lu ms). Type 'help' for USB CLI.",
                      static_cast<unsigned long>(logger::WATCHDOG_TIMEOUT_MS));
 
-    logger::LoggerService service(rtc, storage, config);
-    logger::SerialCli cli(config, storage, rtc, wifi, service);
+    static logger::LoggerService service(rtc, storage, config);
+    static logger::SerialCli cli(config, storage, rtc, wifi, service);
     cli.begin();
-    logger::IntervalSnapshot snap{};
+    static logger::IntervalSnapshot snap{};
     uint32_t last_backlog_attempt_ms = 0;
     bool c1_stall_logged = false;
     bool prev_online = false;
@@ -76,13 +76,14 @@ int main() {
     while (true) {
         const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
         const uint32_t c1_beat_ms = logger::pulse_counter_core1_heartbeat_ms();
-        if ((now_ms - c1_beat_ms) < logger::CORE1_HEARTBEAT_MAX_MS) {
+        const int32_t beat_age_ms = static_cast<int32_t>(now_ms - c1_beat_ms);
+        if (beat_age_ms < static_cast<int32_t>(logger::CORE1_HEARTBEAT_MAX_MS)) {
             watchdog_update();
             c1_stall_logged = false;
         } else if (!c1_stall_logged) {
             c1_stall_logged = true;
-            logger::log_line("WDT", "Core 1 heartbeat stalled (%lu ms); holding watchdog feed",
-                             static_cast<unsigned long>(now_ms - c1_beat_ms));
+            logger::log_line("WDT", "Core 1 heartbeat stalled (%ld ms); holding watchdog feed",
+                             static_cast<long>(beat_age_ms));
         }
 
         cli.poll();

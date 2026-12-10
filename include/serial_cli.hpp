@@ -77,9 +77,10 @@ private:
     bool     line_overflow_            = false;
     bool     prompt_visible_           = false;
     bool     reprint_after_log_        = false;
-    char     line_buf_[512]{};
-    size_t   line_len_                 = 0;
-    char     temp_buf_[RuntimeConfig::MAX_URL_LEN + 1]{};
+    char                 line_buf_[512]{};
+    size_t               line_len_                 = 0;
+    char                 temp_buf_[RuntimeConfig::MAX_URL_LEN + 1]{};
+    mutable StoredRecord print_recs_[32]{};
 };
 
 } // namespace logger

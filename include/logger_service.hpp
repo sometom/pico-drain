@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "api.h"
 #include "config.hpp"
 #include "rtc_manager.hpp"
 #include "runtime_config.hpp"
@@ -31,6 +32,8 @@ private:
     FlashStorage&        storage_;
     const RuntimeConfig& config_;
     bool                 backlog_retry_allowed_ = false;
+    StoredRecord         batch_recs_[API_BATCH_SIZE]{};
+    MeasurementRecord    records_[API_BATCH_SIZE]{};
 };
 
 } // namespace logger

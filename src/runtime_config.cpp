@@ -151,7 +151,8 @@ void RuntimeConfig::load_defaults() {
 void RuntimeConfig::init() {
     load_defaults();
 
-    PersistedConfig stored{};
+    static PersistedConfig stored{};
+    std::memset(&stored, 0, sizeof(stored));
     std::memcpy(&stored,
                 reinterpret_cast<const void*>(flash_read_base() + CONFIG_FLASH_OFFSET),
                 sizeof(PersistedConfig));
@@ -179,7 +180,8 @@ void RuntimeConfig::init() {
     stored.push_url[MAX_URL_LEN]        = '\0';
     stored.api_token[MAX_TOKEN_LEN]     = '\0';
 
-    ParsedUrl parsed{};
+    static ParsedUrl parsed{};
+    parsed = ParsedUrl{};
     if (!is_valid_device_id(stored.device_id) ||
         stored.interval_seconds < MIN_INTERVAL_SEC ||
         stored.interval_seconds > MAX_INTERVAL_SEC ||
@@ -199,7 +201,8 @@ void RuntimeConfig::init() {
 }
 
 bool RuntimeConfig::save_to_flash() {
-    PersistedConfig rec{};
+    static PersistedConfig rec{};
+    std::memset(&rec, 0, sizeof(rec));
     rec.magic            = CONFIG_MAGIC;
     rec.version          = CONFIG_VERSION;
     rec.interval_seconds = interval_seconds_;
@@ -212,7 +215,7 @@ bool RuntimeConfig::save_to_flash() {
         reinterpret_cast<const uint8_t*>(&rec),
         offsetof(PersistedConfig, crc32));
 
-    uint8_t prog_buf[2U * FLASH_PAGE_SIZE];
+    static uint8_t prog_buf[2U * FLASH_PAGE_SIZE];
     std::memset(prog_buf, 0xFF, sizeof(prog_buf));
     std::memcpy(prog_buf, &rec, sizeof(PersistedConfig));
 
