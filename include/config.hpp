@@ -19,7 +19,7 @@ inline constexpr uint8_t  GLITCH_FILTER_MS    = 3;    // Require 3 consecutive m
 inline constexpr uint16_t SWITCH_STUCK_LOW_MS = 10000; // Flag reed switch held continuously LOW >= 10 s
 inline constexpr size_t   DMA_BUF_SAMPLES     = 256;  // 256 ms per ping-pong SRAM buffer
 
-// Leaves GP0/GP1 (UART0), GP4/GP5 (I2C0 DS3231), GP23/24/25/29 (CYW43) free
+// Leaves GP0/GP1 (UART0), GP4/GP5, GP20/GP21 (I2C0 DS3231), GP23/24/25/29 (CYW43) free
 inline constexpr std::array<uint8_t, NUM_CHANNELS> CHANNEL_GPIOS = {
     2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
 };
@@ -41,10 +41,10 @@ inline constexpr uint32_t TOTAL_STORAGE_BYTES        = TOTAL_STORAGE_SECTORS * 4
 inline constexpr uint32_t CONFIG_STORAGE_BYTES       = 4096U; // 1 sector directly below data ring
 
 // RTC Configuration
-// 1 = Coin-cell DS3231 on I2C0 (GP4 SDA / GP5 SCL) with RP2350 Always-On Timer fallback
+// 1 = Coin-cell DS3231 on I2C0 (GP20 SDA / GP21 SCL) with RP2350 Always-On Timer fallback
 #define USE_EXTERNAL_DS3231_RTC 1
-inline constexpr uint8_t  DS3231_I2C_SDA_PIN         = 4;
-inline constexpr uint8_t  DS3231_I2C_SCL_PIN         = 5;
+inline constexpr uint8_t  DS3231_I2C_SDA_PIN         = 20;
+inline constexpr uint8_t  DS3231_I2C_SCL_PIN         = 21;
 inline constexpr uint8_t  DS3231_I2C_ADDR            = 0x68;
 
 inline constexpr uint64_t RTC_SYNC_THRESHOLD_SEC     = 30ULL;         // Only write DS3231/AON when SNTP differs > 30s

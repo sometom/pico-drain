@@ -8,8 +8,6 @@
 | --- | --- | --- | --- | --- |
 | Lysimeter 1 | Channel 0 | `GP2` | Pin 4 | Active-low reed switch to GND |
 | Lysimeter 2 | Channel 1 | `GP3` | Pin 5 | Active-low reed switch to GND |
-| DS3231 RTC | `SDA` (I2C0) | `GP4` | Pin 6 | Connect to DS3231 `SDA` |
-| DS3231 RTC | `SCL` (I2C0) | `GP5` | Pin 7 | Connect to DS3231 `SCL` |
 | Lysimeter 3 | Channel 2 | `GP6` | Pin 9 | Active-low reed switch to GND |
 | Lysimeter 4 | Channel 3 | `GP7` | Pin 10 | Active-low reed switch to GND |
 | Lysimeter 5 | Channel 4 | `GP8` | Pin 11 | Active-low reed switch to GND |
@@ -24,6 +22,8 @@
 | Lysimeter 14 | Channel 13 | `GP17` | Pin 22 | Active-low reed switch to GND |
 | Lysimeter 15 | Channel 14 | `GP18` | Pin 24 | Active-low reed switch to GND |
 | Lysimeter 16 | Channel 15 | `GP19` | Pin 25 | Active-low reed switch to GND |
+| DS3231 RTC | `SDA` (I2C0) | `GP20` | Pin 26 | Connect to DS3231 `SDA` |
+| DS3231 RTC | `SCL` (I2C0) | `GP21` | Pin 27 | Connect to DS3231 `SCL` |
 | DS3231 Power | `VCC` | `3V3(OUT)` | Pin 36 | Use 3.3 V (never 5 V) |
 | Common Ground | `GND` | `GND` | Pins 3, 8, 13, 18, 23, 28, 38 | Shared ground for gauges & RTC |
 
@@ -31,7 +31,7 @@
 
 ### Field Wiring & Coin-Cell Notes
 - **Tipping-Bucket Gauges**: Connect each dry-contact reed switch between its `GPx` pin and any `GND` pin (internal pull-ups enabled; tip pulls line LOW). For cable runs `> 5 m`, use twisted pair (`GPx` + `GND`) with an external `4.7–10 kΩ` pull-up to `3V3(OUT)` and a `100 nF` capacitor from `GPx` to `GND` at the header.
-- **DS3231 RTC (`VCC -> Pin 36`, `GND -> Pin 38`, `SDA -> Pin 6`, `SCL -> Pin 7`)**: On inexpensive `ZS-042` DS3231 boards using a non-rechargeable `CR2032` coin cell, desolder the onboard charging diode or `200 Ω` resistor next to `VCC` so `3.3 V` does not charge the cell.
+- **DS3231 RTC (`VCC -> Pin 36`, `GND -> Pin 38`, `SDA -> Pin 26`, `SCL -> Pin 27`)**: On inexpensive `ZS-042` DS3231 boards using a non-rechargeable `CR2032` coin cell, desolder the onboard charging diode or `200 Ω` resistor next to `VCC` so `3.3 V` does not charge the cell.
 
 ---
 
@@ -86,7 +86,7 @@ All uploads are sent as an HTTP/1.1 `POST` over TLS 1.2 (HTTPS, or HTTP if `http
   | Bit | Value | Constant | Trigger Condition & Field Action |
   | --- | --- | --- | --- |
   | `0` | `1` | `ERR_DS3231_OSF` | DS3231 `OSF=1` sampled before SNTP clears it — replace CR2032 coin cell |
-  | `1` | `2` | `ERR_DS3231_I2C` | DS3231 unreachable on I2C0 — inspect `GP4`/`GP5` wiring or RTC module |
+  | `1` | `2` | `ERR_DS3231_I2C` | DS3231 unreachable on I2C0 — inspect `GP20`/`GP21` wiring or RTC module |
   | `2` | `4` | `ERR_SNTP_FAILED` | Wi-Fi online, SNTP (UDP `123`) failed — check firewall / NTP reachability |
   | `3` | `8` | `ERR_RTC_DRIFT_LARGE` | SNTP corrected local clock by `> 30 s` — inspect RTC battery / crystal |
   | `4` | `16` | `ERR_WDT_REBOOT` | Unexpected hardware watchdog reset recovered — inspect power stability or hangs |

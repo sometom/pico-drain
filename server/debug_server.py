@@ -45,7 +45,7 @@ ERROR_FLAG_DEFS: list[dict[str, Any]] = [
         "code": "ERR_DS3231_I2C",
         "label": "DS3231 I2C",
         "severity": "err",
-        "hint": "Check GP4/GP5 wiring or RTC module",
+        "hint": "Check GP20/GP21 wiring or RTC module",
     },
     {
         "bit": 2,
