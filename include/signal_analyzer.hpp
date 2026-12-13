@@ -93,6 +93,21 @@ struct MainFilterSimResult {
     bool     stuck_low       = false;
 };
 
+struct RecalibrationResult {
+    bool     replay_complete     = true;
+    bool     found_exact         = false;
+    uint32_t target_clicks       = 0;
+    uint8_t  rec_glitch_filter_ms = GLITCH_FILTER_MS;
+    uint32_t rec_debounce_ms     = DEBOUNCE_MS;
+    uint8_t  glitch_min_ms       = 0;
+    uint8_t  glitch_max_ms       = 0;
+    uint32_t debounce_min_ms     = 0;
+    uint32_t debounce_max_ms     = 0;
+    uint32_t simulated_clicks    = 0;
+    uint32_t min_achievable      = 0;
+    uint32_t max_achievable      = 0;
+};
+
 MainFilterSimResult simulate_main_filter_runs(const std::vector<RunSegment1ms>& runs,
                                               uint8_t glitch_filter_ms,
                                               uint32_t debounce_ms,
@@ -121,6 +136,9 @@ public:
     bool pop_click_event(AnalyzerClickEvent& out_event);
 
     AnalyzerSignalReport build_report(uint16_t main_fw_count, const PulseHealthInfo& main_health) const;
+
+    // Sweep GLITCH_FILTER_MS & DEBOUNCE_MS over recorded 1 ms stream to match user's actual click count.
+    RecalibrationResult solve_for_actual_clicks(uint32_t actual_clicks) const;
 
     uint8_t  channel() const { return channel_; }
     uint8_t  gpio() const { return CHANNEL_GPIOS[channel_]; }

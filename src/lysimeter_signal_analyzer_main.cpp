@@ -270,8 +270,13 @@ void print_banner(uint8_t ch) {
     print_status(ch);
     std::printf(
         "\n"
-        "  Connect drain collector to Lysimeter 1 (GP%u, Pin %u).\n"
-        "  Press ENTER to start pouring test | Commands: 'ch <0-15>', 'verify <N>', 'status', 'help'\n"
+        "  How to calibrate:\n"
+        "    1. Wire drain collector reed switch to GP%u (Pin %u) & GND.\n"
+        "    2. Press ENTER to start, pour water (include slow drips + fast flow).\n"
+        "    3. Press ENTER again to stop and view click counts + recommended params.\n"
+        "    4. If count looks off, run 'verify <actual_clicks>' to auto-fit settings.\n"
+        "\n"
+        "  Type 'help' for full instructions & commands, or press ENTER to start.\n"
         "> ",
         static_cast<unsigned>(logger::CHANNEL_GPIOS[0]),
         static_cast<unsigned>(logger::physical_header_pin(logger::CHANNEL_GPIOS[0])));
@@ -280,12 +285,32 @@ void print_banner(uint8_t ch) {
 
 void print_help() {
     std::printf(
-        "\nCommands:\n"
-        "  <ENTER>      Start pouring test (and press ENTER again to stop & analyze)\n"
-        "  ch <0..15>   Select input channel (default 0 = Lysimeter 1 on GP%u, Pin %u)\n"
-        "  verify <N>   Compare your manual click count N against last test results\n"
-        "  status       Show selected pin state & compiled main-firmware config\n"
-        "  help | ?     Show this help\n",
+        "\n"
+        "==================== Signal Analyzer - How To Use =====================\n"
+        "  1) CONNECT : Wire Lysimeter 1 switch between GP%u (Pin %u) and GND.\n"
+        "               (Or switch channels before a run with 'ch <0..15>'.)\n"
+        "               Run 'status' to verify Pin=HIGH when bucket is at rest.\n"
+        "  2) START   : Press ENTER on an empty line to begin 10 kHz capture.\n"
+        "  3) POUR    : Pour water into the collector -- try both slow tips and fast\n"
+        "               pouring. Live clicks & bounce metrics print as you pour.\n"
+        "  4) STOP    : Press ENTER again when done to print the full report:\n"
+        "               - Physical Clicks vs Main Firmware Count vs Sim Count\n"
+        "               - Recommended GLITCH_FILTER_MS, DEBOUNCE_MS, DMA_BUF_SAMPLES,\n"
+        "                 and SWITCH_STUCK_LOW_MS for include/config.hpp\n"
+        "  5) VERIFY  : If you counted N real tips and the report didn't match N,\n"
+        "               type 'verify <N>' right after the run. It replays your\n"
+        "               captured signal to find the exact parameter range for N\n"
+        "               (or warns if the switch physically missed closures).\n"
+        "\n"
+        "Commands:\n"
+        "  <ENTER>      Start pouring test (and press ENTER again to stop)\n"
+        "  ch <0..15>   Select channel (default 0 = Lysimeter 1 on GP%u, Pin %u)\n"
+        "  verify <N>   Solve for GLITCH_FILTER_MS & DEBOUNCE_MS matching N clicks\n"
+        "  status       Show active channel, live pin level & compiled defaults\n"
+        "  help | ? | h Show this guide\n"
+        "========================================================================\n",
+        static_cast<unsigned>(logger::CHANNEL_GPIOS[0]),
+        static_cast<unsigned>(logger::physical_header_pin(logger::CHANNEL_GPIOS[0])),
         static_cast<unsigned>(logger::CHANNEL_GPIOS[0]),
         static_cast<unsigned>(logger::physical_header_pin(logger::CHANNEL_GPIOS[0])));
 }
@@ -516,7 +541,7 @@ void handle_idle_command(const char* line,
         return;
     }
 
-    if (std::strcmp(buf, "help") == 0 || std::strcmp(buf, "?") == 0) {
+    if (std::strcmp(buf, "help") == 0 || std::strcmp(buf, "?") == 0 || std::strcmp(buf, "h") == 0) {
         print_help();
     } else if (std::strcmp(buf, "status") == 0) {
         print_status(selected_ch);
@@ -561,12 +586,45 @@ void handle_idle_command(const char* line,
                     static_cast<unsigned long>(g_last_report.physical_clicks), diff_phys,
                     static_cast<unsigned>(g_last_report.main_fw_clicks), diff_main,
                     static_cast<unsigned long>(g_last_report.rec_simulated_clicks), diff_rec);
-                if (diff_main != 0 && diff_rec == 0) {
-                    std::printf("  -> Recommended parameters match your manual count 100%%.\n");
-                } else if (diff_phys < 0) {
-                    std::printf("  -> Fewer clicks detected than poured; check reed-switch wiring/orientation.\n");
-                } else if (diff_phys > 0) {
-                    std::printf("  -> Extra clicks detected; check for severe rock-back > 65 ms or EMI.\n");
+
+                if (diff_phys == 0 && diff_rec == 0 && diff_main == 0) {
+                    std::printf("  -> All counts match your manual count 100%%!\n");
+                } else {
+                    const auto solved = g_analyzer.solve_for_actual_clicks(static_cast<uint32_t>(actual));
+                    if (!solved.replay_complete) {
+                        std::printf("  [NOTE] Recording exceeded 4096 transitions; re-test with a shorter pour for full replay.\n");
+                    }
+                    if (solved.found_exact) {
+                        std::printf(
+                            "  -> Ground-Truth Fit Found (matches %ld clicks):\n"
+                            "     GLITCH_FILTER_MS = %u ms  (safe range %u..%u ms)\n"
+                            "     DEBOUNCE_MS      = %lu ms (safe range %lu..%lu ms)\n",
+                            actual,
+                            static_cast<unsigned>(solved.rec_glitch_filter_ms),
+                            static_cast<unsigned>(solved.glitch_min_ms),
+                            static_cast<unsigned>(solved.glitch_max_ms),
+                            static_cast<unsigned long>(solved.rec_debounce_ms),
+                            static_cast<unsigned long>(solved.debounce_min_ms),
+                            static_cast<unsigned long>(solved.debounce_max_ms));
+                    } else if (actual > static_cast<long>(solved.max_achievable)) {
+                        std::printf(
+                            "  -> No software parameter yields %ld clicks (max seen on wire: %lu).\n"
+                            "     Cause: missed electrical closure (loose wire, reed magnet gap too wide, or <1 ms sweep).\n",
+                            actual,
+                            static_cast<unsigned long>(solved.max_achievable));
+                    } else if (actual < static_cast<long>(solved.min_achievable)) {
+                        std::printf(
+                            "  -> No software parameter yields as few as %ld clicks (min seen: %lu).\n"
+                            "     Cause: severe >15 ms EMI glitches or >250 ms mechanical chatter/rock-back.\n",
+                            actual,
+                            static_cast<unsigned long>(solved.min_achievable));
+                    } else {
+                        std::printf(
+                            "  -> Closest achievable count: %lu with GLITCH_FILTER_MS=%u ms, DEBOUNCE_MS=%lu ms.\n",
+                            static_cast<unsigned long>(solved.simulated_clicks),
+                            static_cast<unsigned>(solved.rec_glitch_filter_ms),
+                            static_cast<unsigned long>(solved.rec_debounce_ms));
+                    }
                 }
             }
         }

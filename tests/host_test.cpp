@@ -971,6 +971,36 @@ static void test_signal_analyzer() {
     const auto r3 = analyzer.build_report(final_counts[0], health);
     assert(r3.physical_clicks == 0);
     assert(r3.warn_no_clicks);
+
+    // 4) Ground-truth recalibration: 4 ms EMI spike + 18 ms severe rock-back @ 100 ms fool initial clustering
+    //    into counting >3 clicks, yet verify(3) solves directly for the exact safe (GLITCH_FILTER_MS, DEBOUNCE_MS) plateau!
+    logger::error_flags_clear_all();
+    logger::pulse_counter_init();
+    analyzer.reset(0, logger::PIO_SAMPLE_HZ, logger::SIGNAL_ANALYZER_OVERSAMPLE);
+    events.clear();
+    feed_analyzer_and_main(analyzer, all_high, 500, events);
+    // Isolated 4 ms EMI spike (> 2 ms threshold)
+    feed_analyzer_and_main(analyzer, ch0_low, 40, events);
+    feed_analyzer_and_main(analyzer, all_high, 1000, events);
+    // 3 real 40 ms tips, each with an 18 ms rock-back pulse 70 ms after tip start (exceeds 12 ms rebound heuristic)
+    for (int k = 0; k < 3; ++k) {
+        feed_analyzer_and_main(analyzer, ch0_low, 400, events);
+        feed_analyzer_and_main(analyzer, all_high, 300, events);
+        feed_analyzer_and_main(analyzer, ch0_low, 180, events);
+        feed_analyzer_and_main(analyzer, all_high, 2120, events); // 300 ms period
+    }
+    analyzer.finish();
+    assert(analyzer.physical_clicks() == 7); // Initial clustering fooled by 4 ms EMI + 3x 18 ms rock-backs
+    const auto solved = analyzer.solve_for_actual_clicks(3);
+    assert(solved.found_exact);
+    assert(solved.simulated_clicks == 3);
+    assert(solved.rec_glitch_filter_ms >= 5 && solved.rec_glitch_filter_ms <= 15);
+    assert(solved.rec_debounce_ms >= 90 && solved.rec_debounce_ms <= 220);
+
+    // Impossible target (> max wires closures seen) reports hardware under-count cause
+    const auto impossible = analyzer.solve_for_actual_clicks(25);
+    assert(!impossible.found_exact);
+    assert(impossible.max_achievable < 25);
 }
 
 int main() {

@@ -495,4 +495,128 @@ AnalyzerSignalReport SignalAnalyzer::build_report(uint16_t main_fw_count,
     return r;
 }
 
+RecalibrationResult SignalAnalyzer::solve_for_actual_clicks(uint32_t actual_clicks) const {
+    static constexpr std::array<uint8_t, 12> kGlitchCandidates = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15
+    };
+    static constexpr std::array<uint32_t, 22> kDebounceCandidates = {
+        10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70,
+        80, 90, 100, 110, 120, 140, 160, 180, 200, 220, 250
+    };
+
+    RecalibrationResult res{};
+    res.replay_complete = replay_complete_;
+    res.target_clicks   = actual_clicks;
+    res.min_achievable  = UINT32_MAX;
+    res.max_achievable  = 0;
+
+    uint32_t grid[kGlitchCandidates.size()][kDebounceCandidates.size()]{};
+    uint32_t best_diff = UINT32_MAX;
+    size_t best_gi = 0;
+    size_t best_di = 0;
+
+    for (size_t gi = 0; gi < kGlitchCandidates.size(); ++gi) {
+        for (size_t di = 0; di < kDebounceCandidates.size(); ++di) {
+            const auto sim = simulate_main_filter_runs(
+                runs_1ms_, kGlitchCandidates[gi], kDebounceCandidates[di], rec_stuck_low_ms_);
+            grid[gi][di] = sim.accepted_clicks;
+            if (sim.accepted_clicks < res.min_achievable) res.min_achievable = sim.accepted_clicks;
+            if (sim.accepted_clicks > res.max_achievable) res.max_achievable = sim.accepted_clicks;
+
+            const uint32_t diff = (sim.accepted_clicks >= actual_clicks)
+                                  ? (sim.accepted_clicks - actual_clicks)
+                                  : (actual_clicks - sim.accepted_clicks);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best_gi = gi;
+                best_di = di;
+            }
+        }
+    }
+
+    if (res.min_achievable == UINT32_MAX) {
+        res.min_achievable = 0;
+    }
+
+    if (best_diff != 0) {
+        res.found_exact          = false;
+        res.rec_glitch_filter_ms = kGlitchCandidates[best_gi];
+        res.rec_debounce_ms      = kDebounceCandidates[best_di];
+        res.simulated_clicks     = grid[best_gi][best_di];
+        return res;
+    }
+
+    // Found exact matches: pick the widest safe debounce plateau and robust middle glitch value
+    int best_score = -1;
+    uint8_t chosen_g = kGlitchCandidates[best_gi];
+    uint32_t chosen_d = kDebounceCandidates[best_di];
+    uint32_t best_d_min = chosen_d;
+    uint32_t best_d_max = chosen_d;
+
+    for (size_t gi = 0; gi < kGlitchCandidates.size(); ++gi) {
+        size_t di = 0;
+        while (di < kDebounceCandidates.size()) {
+            if (grid[gi][di] != actual_clicks) {
+                ++di;
+                continue;
+            }
+            size_t end_di = di;
+            while (end_di + 1 < kDebounceCandidates.size() && grid[gi][end_di + 1] == actual_clicks) {
+                ++end_di;
+            }
+            const uint32_t d_span = kDebounceCandidates[end_di] - kDebounceCandidates[di];
+            // Count how many adjacent glitch values also match around (gi, mid_di)
+            const size_t mid_di = (di + end_di) / 2u;
+            int g_neighbors = 0;
+            for (size_t g2 = 0; g2 < kGlitchCandidates.size(); ++g2) {
+                if (grid[g2][mid_di] == actual_clicks) ++g_neighbors;
+            }
+            // Prefer wide debounce plateau, multiple valid glitch settings, and moderate glitch filter (>= 3 ms)
+            int score = static_cast<int>(d_span) + (g_neighbors * 20);
+            if (kGlitchCandidates[gi] >= 3 && kGlitchCandidates[gi] <= 8) score += 15;
+            if (kGlitchCandidates[gi] == GLITCH_FILTER_MS) score += 5;
+
+            if (score > best_score) {
+                best_score = score;
+                chosen_g   = kGlitchCandidates[gi];
+                best_d_min = kDebounceCandidates[di];
+                best_d_max = kDebounceCandidates[end_di];
+                chosen_d   = round_up_5((best_d_min + best_d_max) / 2u);
+                if (chosen_d < best_d_min) chosen_d = best_d_min;
+                if (chosen_d > best_d_max) chosen_d = best_d_max;
+            }
+            di = end_di + 1u;
+        }
+    }
+
+    // Refine GLITCH_FILTER_MS to middle of contiguous valid G band at chosen_d
+    size_t chosen_di = 0;
+    for (size_t di = 0; di < kDebounceCandidates.size(); ++di) {
+        if (kDebounceCandidates[di] >= chosen_d) {
+            chosen_di = di;
+            break;
+        }
+    }
+    uint8_t band_g_min = chosen_g;
+    uint8_t band_g_max = chosen_g;
+    for (size_t gi = 0; gi < kGlitchCandidates.size(); ++gi) {
+        if (grid[gi][chosen_di] == actual_clicks) {
+            if (kGlitchCandidates[gi] < band_g_min) band_g_min = kGlitchCandidates[gi];
+            if (kGlitchCandidates[gi] > band_g_max) band_g_max = kGlitchCandidates[gi];
+        }
+    }
+    const uint8_t mid_g = static_cast<uint8_t>((static_cast<uint32_t>(band_g_min) + band_g_max) / 2u);
+    const auto final_sim = simulate_main_filter_runs(runs_1ms_, mid_g, chosen_d, rec_stuck_low_ms_);
+
+    res.found_exact          = (final_sim.accepted_clicks == actual_clicks);
+    res.rec_glitch_filter_ms = res.found_exact ? mid_g : chosen_g;
+    res.rec_debounce_ms      = chosen_d;
+    res.glitch_min_ms        = band_g_min;
+    res.glitch_max_ms        = band_g_max;
+    res.debounce_min_ms      = best_d_min;
+    res.debounce_max_ms      = best_d_max;
+    res.simulated_clicks     = res.found_exact ? final_sim.accepted_clicks : actual_clicks;
+    return res;
+}
+
 } // namespace logger
