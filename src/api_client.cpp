@@ -1,9 +1,11 @@
 #include "api.h"
 #include "ca_certs.hpp"
 #include "config.hpp"
+#include "diag.hpp"
 #include "log.hpp"
 #include "runtime_config.hpp"
 
+#include "hardware/timer.h"
 #include "hardware/watchdog.h"
 #include "lwip/altcp.h"
 #include "lwip/altcp_tcp.h"
@@ -17,6 +19,7 @@
 #include "pico/cyw43_arch.h"
 #include "pico/stdlib.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +38,9 @@ namespace {
 
 constexpr uint64_t NTP_UNIX_OFFSET = 2208988800ULL;
 
+SntpDiagState g_sntp_diag{};
+HttpDiagState g_http_diag{};
+
 template <typename Pred>
 bool wait_until_or_timeout(Pred&& done, uint32_t timeout_ms) {
     const uint32_t start = to_ms_since_boot(get_absolute_time());
@@ -46,57 +52,92 @@ bool wait_until_or_timeout(Pred&& done, uint32_t timeout_ms) {
 }
 
 struct DnsWait {
-    volatile bool done = false;
-    ip_addr_t addr{};
+    std::atomic<uint32_t> active_gen{0};
+    volatile uint32_t     done_gen{0};
+    ip_addr_t             addr{};
 };
 
+DnsWait g_dns_wait{};
+
 void dns_cb(const char*, const ip_addr_t* ipaddr, void* arg) {
-    auto* w = static_cast<DnsWait*>(arg);
-    if (ipaddr) {
-        w->addr = *ipaddr;
-    } else {
-        ip_addr_set_zero(&w->addr);
+    const uint32_t cb_gen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+    if (cb_gen == 0 || cb_gen != g_dns_wait.active_gen.load(std::memory_order_acquire)) {
+        return; // Late callback from an expired lookup: safely ignore without touching any stack frame.
     }
-    w->done = true;
+    if (ipaddr) {
+        g_dns_wait.addr = *ipaddr;
+    } else {
+        ip_addr_set_zero(&g_dns_wait.addr);
+    }
+    g_dns_wait.done_gen = cb_gen;
 }
 
-bool resolve_host(const char* host, ip_addr_t& out_ip, uint32_t timeout_ms) {
+bool resolve_host(const char* host,
+                  ip_addr_t& out_ip,
+                  uint32_t timeout_ms,
+                  NetStageError& out_err,
+                  int& out_lwip_err) {
+    out_lwip_err = 0;
     if (ipaddr_aton(host, &out_ip)) {
         return true;
     }
-    DnsWait wait{};
+
+    uint32_t req_gen = g_dns_wait.active_gen.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    if (req_gen == 0) {
+        req_gen = g_dns_wait.active_gen.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    }
+    g_dns_wait.done_gen = 0;
+    ip_addr_set_zero(&g_dns_wait.addr);
+
     cyw43_arch_lwip_begin();
-    const err_t err = dns_gethostbyname(host, &wait.addr, dns_cb, &wait);
+    const err_t err = dns_gethostbyname(
+        host,
+        &g_dns_wait.addr,
+        dns_cb,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(req_gen)));
     cyw43_arch_lwip_end();
 
     if (err == ERR_OK) {
-        out_ip = wait.addr;
+        g_dns_wait.active_gen.fetch_add(1, std::memory_order_release);
+        out_ip = g_dns_wait.addr;
         return true;
     }
     if (err != ERR_INPROGRESS) {
+        g_dns_wait.active_gen.fetch_add(1, std::memory_order_release);
+        out_err = NetStageError::DnsStartErr;
+        out_lwip_err = static_cast<int>(err);
         log_line("API", "DNS start failed for %s (err=%d)", host, static_cast<int>(err));
         return false;
     }
 
-    wait_until_or_timeout([&]() { return wait.done; }, timeout_ms);
-    if (!wait.done || ip_addr_isany(&wait.addr)) {
-        log_line("API", "DNS resolve failed for %s", host);
+    wait_until_or_timeout([&]() { return g_dns_wait.done_gen == req_gen; }, timeout_ms);
+    if (g_dns_wait.done_gen != req_gen) {
+        g_dns_wait.active_gen.fetch_add(1, std::memory_order_release);
+        out_err = NetStageError::DnsTimeout;
+        log_line("API", "DNS timeout for %s", host);
         return false;
     }
-    out_ip = wait.addr;
+    if (ip_addr_isany(&g_dns_wait.addr)) {
+        out_err = NetStageError::DnsNoAddr;
+        log_line("API", "DNS returned empty address for %s", host);
+        return false;
+    }
+    out_ip = g_dns_wait.addr;
     return true;
 }
 
 struct NtpWait {
-    volatile bool done = false;
-    uint64_t epoch = 0;
+    volatile bool done       = false;
+    volatile bool bad_packet = false;
+    uint64_t      epoch      = 0;
 };
 
 void ntp_recv_cb(void* arg, struct udp_pcb*, struct pbuf* p, const ip_addr_t*, u16_t) {
     auto* w = static_cast<NtpWait*>(arg);
-    if (p && p->tot_len == 48) {
-        const uint8_t mode = pbuf_get_at(p, 0) & 0x07;
-        if (mode == 4 || mode == 5) {
+    if (p && p->tot_len >= 48) {
+        const uint8_t mode    = pbuf_get_at(p, 0) & 0x07;
+        const uint8_t stratum = pbuf_get_at(p, 1);
+        if ((mode == 4 || mode == 5) && stratum > 0) {
             uint8_t sec_buf[4] = {0};
             pbuf_copy_partial(p, sec_buf, 4, 40);
             const uint32_t ntp_sec = (static_cast<uint32_t>(sec_buf[0]) << 24) |
@@ -105,29 +146,39 @@ void ntp_recv_cb(void* arg, struct udp_pcb*, struct pbuf* p, const ip_addr_t*, u
                                      static_cast<uint32_t>(sec_buf[3]);
             if (ntp_sec > NTP_UNIX_OFFSET) {
                 w->epoch = static_cast<uint64_t>(ntp_sec) - NTP_UNIX_OFFSET;
-                w->done = true;
+                w->done  = true;
+            } else {
+                w->bad_packet = true;
             }
+        } else {
+            w->bad_packet = true;
         }
+    } else if (p) {
+        w->bad_packet = true;
     }
     if (p) pbuf_free(p);
 }
 
 struct HttpTxState {
-    const char* request = nullptr;
-    size_t      request_len = 0;
-    volatile bool finished = false;
-    volatile bool failed   = false;
-    int           status_code = 0;
-    char          rx_buf[512] = {0};
-    size_t        rx_len = 0;
-    struct altcp_pcb* pcb = nullptr;
+    const char*       request     = nullptr;
+    size_t            request_len = 0;
+    volatile bool     finished    = false;
+    volatile bool     failed      = false;
+    volatile int      lwip_err    = 0;
+    int               status_code = 0;
+    char              rx_buf[512] = {0};
+    size_t            rx_len      = 0;
+    struct altcp_pcb* pcb         = nullptr;
 };
 
 err_t http_recv_cb(void* arg, struct altcp_pcb* pcb, struct pbuf* p, err_t err) {
     auto* st = static_cast<HttpTxState*>(arg);
     if (!p || err != ERR_OK) {
         if (p) pbuf_free(p);
-        if (err != ERR_OK) st->failed = true;
+        if (err != ERR_OK) {
+            st->failed = true;
+            st->lwip_err = static_cast<int>(err);
+        }
         st->finished = true;
         return ERR_OK;
     }
@@ -149,23 +200,30 @@ err_t http_recv_cb(void* arg, struct altcp_pcb* pcb, struct pbuf* p, err_t err) 
     return ERR_OK;
 }
 
-void http_err_cb(void* arg, err_t) {
+void http_err_cb(void* arg, err_t err) {
     auto* st = static_cast<HttpTxState*>(arg);
-    st->pcb = nullptr;
-    st->failed = true;
+    st->pcb      = nullptr;
+    st->lwip_err = static_cast<int>(err);
+    st->failed   = true;
     st->finished = true;
 }
 
 err_t http_connected_cb(void* arg, struct altcp_pcb* pcb, err_t err) {
     auto* st = static_cast<HttpTxState*>(arg);
     if (err != ERR_OK) {
-        st->failed = true;
+        st->lwip_err = static_cast<int>(err);
+        st->failed   = true;
         st->finished = true;
         return err;
     }
+    if (!st->request || st->request_len == 0) {
+        st->finished = true;
+        return ERR_OK;
+    }
     const err_t wr = altcp_write(pcb, st->request, static_cast<u16_t>(st->request_len), TCP_WRITE_FLAG_COPY);
     if (wr != ERR_OK) {
-        st->failed = true;
+        st->lwip_err = static_cast<int>(wr);
+        st->failed   = true;
         st->finished = true;
         return wr;
     }
@@ -186,12 +244,36 @@ struct altcp_tls_config* shared_tls_config() {
     return s_tls_cfg;
 }
 
+void close_altcp_safely(struct altcp_pcb*& pcb) {
+    if (!pcb) return;
+    altcp_arg(pcb, nullptr);
+    altcp_recv(pcb, nullptr);
+    altcp_err(pcb, nullptr);
+    if (altcp_close(pcb) != ERR_OK) {
+        altcp_abort(pcb);
+    }
+    pcb = nullptr;
+}
+
 bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& out_status,
                           char* out_err_body, size_t out_err_cap) {
     if (out_err_body && out_err_cap > 0) out_err_body[0] = '\0';
-    ip_addr_t server_ip{};
-    if (!resolve_host(url.host, server_ip, API_HTTP_TIMEOUT_MS)) return false;
+    g_http_diag.last_attempt_uptime_s = static_cast<uint32_t>(time_us_64() / 1000000ULL);
+    g_http_diag.last_status = 0;
+    g_http_diag.last_lwip_err = 0;
 
+    diag_set_stage(BootStage::HttpDns);
+    ip_addr_t server_ip{};
+    NetStageError dns_err = NetStageError::NotRun;
+    int lwip_err = 0;
+    if (!resolve_host(url.host, server_ip, API_HTTP_TIMEOUT_MS, dns_err, lwip_err)) {
+        g_http_diag.last_err = dns_err;
+        g_http_diag.last_lwip_err = lwip_err;
+        return false;
+    }
+    ipaddr_ntoa_r(&server_ip, g_http_diag.resolved_ip, sizeof(g_http_diag.resolved_ip));
+
+    diag_set_stage(BootStage::HttpTcp);
     static HttpTxState st{};
     st = HttpTxState{};
     st.request = raw_request;
@@ -202,6 +284,7 @@ bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& ou
         struct altcp_tls_config* tls_cfg = shared_tls_config();
         if (!tls_cfg) {
             cyw43_arch_lwip_end();
+            g_http_diag.last_err = NetStageError::HttpSocketErr;
             return false;
         }
         st.pcb = altcp_tls_new(tls_cfg, IP_GET_TYPE(&server_ip));
@@ -217,6 +300,7 @@ bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& ou
 
     if (!st.pcb) {
         cyw43_arch_lwip_end();
+        g_http_diag.last_err = NetStageError::HttpSocketErr;
         log_line("API", "Failed to allocate %s socket", url.use_tls ? "TLS" : "TCP");
         return false;
     }
@@ -225,12 +309,18 @@ bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& ou
     altcp_recv(st.pcb, http_recv_cb);
     altcp_err(st.pcb, http_err_cb);
     const err_t err = altcp_connect(st.pcb, &server_ip, url.port, http_connected_cb);
+    if (err != ERR_OK && st.pcb) {
+        altcp_arg(st.pcb, nullptr);
+        altcp_recv(st.pcb, nullptr);
+        altcp_err(st.pcb, nullptr);
+        altcp_abort(st.pcb);
+        st.pcb = nullptr;
+    }
     cyw43_arch_lwip_end();
 
     if (err != ERR_OK) {
-        cyw43_arch_lwip_begin();
-        if (st.pcb) altcp_abort(st.pcb);
-        cyw43_arch_lwip_end();
+        g_http_diag.last_err = NetStageError::HttpConnectErr;
+        g_http_diag.last_lwip_err = static_cast<int>(err);
         log_line("API", "%s connect start failed (%d)", url.use_tls ? "TLS" : "TCP", static_cast<int>(err));
         return false;
     }
@@ -254,18 +344,12 @@ bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& ou
         API_HTTP_TIMEOUT_MS);
 
     cyw43_arch_lwip_begin();
-    if (st.pcb) {
-        altcp_arg(st.pcb, nullptr);
-        altcp_recv(st.pcb, nullptr);
-        altcp_err(st.pcb, nullptr);
-        if (altcp_close(st.pcb) != ERR_OK) {
-            altcp_abort(st.pcb);
-        }
-        st.pcb = nullptr;
-    }
+    close_altcp_safely(st.pcb);
     cyw43_arch_lwip_end();
 
     if (st.failed || st.status_code == 0) {
+        g_http_diag.last_err = st.failed ? NetStageError::HttpConnectErr : NetStageError::HttpTimeout;
+        g_http_diag.last_lwip_err = st.lwip_err;
         log_line("API", "%s request failed (%s:%u)",
                  url.use_tls ? "HTTPS" : "HTTP",
                  url.host,
@@ -289,31 +373,76 @@ bool perform_http_request(const ParsedUrl& url, const char* raw_request, int& ou
         }
     }
     out_status = st.status_code;
+    g_http_diag.last_status = out_status;
+    g_http_diag.last_err = (out_status >= 200 && out_status < 300)
+                             ? NetStageError::Ok
+                             : NetStageError::HttpBadStatus;
     return true;
 }
 
 } // namespace
 
-bool api_get_wifi_timestamp(uint64_t& out_epoch) {
-    ip_addr_t ntp_ip{};
-    if (!resolve_host(API_NTP_SERVER_HOST, ntp_ip, API_NTP_TIMEOUT_MS)) return false;
+const SntpDiagState& api_last_sntp_diag() {
+    return g_sntp_diag;
+}
 
+const HttpDiagState& api_last_http_diag() {
+    return g_http_diag;
+}
+
+bool api_get_wifi_timestamp(uint64_t& out_epoch) {
+    ++g_sntp_diag.attempt_count;
+    g_sntp_diag.last_attempt_uptime_s = static_cast<uint32_t>(time_us_64() / 1000000ULL);
+    g_sntp_diag.last_lwip_err = 0;
+
+    diag_set_stage(BootStage::SntpDns);
+    ip_addr_t ntp_ip{};
+    NetStageError dns_err = NetStageError::NotRun;
+    int lwip_err = 0;
+    if (!resolve_host(API_NTP_SERVER_HOST, ntp_ip, API_NTP_TIMEOUT_MS, dns_err, lwip_err)) {
+        g_sntp_diag.last_err = dns_err;
+        g_sntp_diag.last_lwip_err = lwip_err;
+        return false;
+    }
+    ipaddr_ntoa_r(&ntp_ip, g_sntp_diag.resolved_ip, sizeof(g_sntp_diag.resolved_ip));
+
+    diag_set_stage(BootStage::SntpUdp);
     NtpWait wait{};
     cyw43_arch_lwip_begin();
     struct udp_pcb* pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
     if (!pcb) {
         cyw43_arch_lwip_end();
+        g_sntp_diag.last_err = NetStageError::UdpAllocErr;
         return false;
     }
     udp_recv(pcb, ntp_recv_cb, &wait);
     struct pbuf* p = pbuf_alloc(PBUF_TRANSPORT, 48, PBUF_RAM);
+    err_t send_err = ERR_MEM;
     if (p) {
         std::memset(p->payload, 0, 48);
         static_cast<uint8_t*>(p->payload)[0] = 0x1B;
-        udp_sendto(pcb, p, &ntp_ip, API_NTP_SERVER_PORT);
+        send_err = udp_sendto(pcb, p, &ntp_ip, API_NTP_SERVER_PORT);
         pbuf_free(p);
     }
     cyw43_arch_lwip_end();
+
+    if (!p) {
+        cyw43_arch_lwip_begin();
+        udp_remove(pcb);
+        cyw43_arch_lwip_end();
+        g_sntp_diag.last_err = NetStageError::UdpAllocErr;
+        log_line("TIME", "SNTP pbuf alloc failed");
+        return false;
+    }
+    if (send_err != ERR_OK) {
+        cyw43_arch_lwip_begin();
+        udp_remove(pcb);
+        cyw43_arch_lwip_end();
+        g_sntp_diag.last_err = NetStageError::UdpSendErr;
+        g_sntp_diag.last_lwip_err = static_cast<int>(send_err);
+        log_line("TIME", "SNTP UDP send failed (err=%d)", static_cast<int>(send_err));
+        return false;
+    }
 
     wait_until_or_timeout([&]() { return wait.done; }, API_NTP_TIMEOUT_MS);
 
@@ -322,10 +451,16 @@ bool api_get_wifi_timestamp(uint64_t& out_epoch) {
     cyw43_arch_lwip_end();
 
     if (!wait.done || wait.epoch == 0) {
-        log_line("TIME", "SNTP sync failed (%s)", API_NTP_SERVER_HOST);
+        g_sntp_diag.last_err = wait.bad_packet ? NetStageError::BadNtpPacket : NetStageError::SntpTimeout;
+        log_line("TIME", "SNTP sync failed (%s -> %s)", API_NTP_SERVER_HOST, g_sntp_diag.resolved_ip);
         return false;
     }
+
     out_epoch = wait.epoch;
+    ++g_sntp_diag.success_count;
+    g_sntp_diag.last_err = NetStageError::Ok;
+    g_sntp_diag.last_success_uptime_s = static_cast<uint32_t>(time_us_64() / 1000000ULL);
+    g_sntp_diag.last_epoch = out_epoch;
     log_line("TIME", "SNTP sync epoch=%llu", static_cast<unsigned long long>(out_epoch));
     return true;
 }
@@ -341,6 +476,7 @@ bool api_upload_records(const MeasurementRecord* records,
     static ParsedUrl url{};
     url = ParsedUrl{};
     if (!parse_url(push_url, url)) {
+        g_http_diag.last_err = NetStageError::HttpInvalidUrl;
         log_line("API", "Invalid push URL configured");
         return false;
     }
@@ -414,6 +550,67 @@ bool api_upload_records(const MeasurementRecord* records,
         return false;
     }
     return true;
+}
+
+bool api_probe_tcp(const char* push_url,
+                   char* out_ip,
+                   size_t ip_cap,
+                   int& out_lwip_err,
+                   uint32_t& out_rtt_ms) {
+    if (out_ip && ip_cap > 0) std::snprintf(out_ip, ip_cap, "0.0.0.0");
+    out_lwip_err = 0;
+    out_rtt_ms = 0;
+
+    static ParsedUrl url{};
+    url = ParsedUrl{};
+    if (!parse_url(push_url, url)) {
+        return false;
+    }
+
+    ip_addr_t server_ip{};
+    NetStageError dns_err = NetStageError::NotRun;
+    if (!resolve_host(url.host, server_ip, 3000, dns_err, out_lwip_err)) {
+        return false;
+    }
+    if (out_ip && ip_cap > 0) {
+        ipaddr_ntoa_r(&server_ip, out_ip, static_cast<int>(ip_cap));
+    }
+
+    static HttpTxState st{};
+    st = HttpTxState{};
+    const uint32_t start_ms = to_ms_since_boot(get_absolute_time());
+
+    cyw43_arch_lwip_begin();
+    st.pcb = altcp_tcp_new_ip_type(IP_GET_TYPE(&server_ip));
+    if (!st.pcb) {
+        cyw43_arch_lwip_end();
+        return false;
+    }
+    altcp_arg(st.pcb, &st);
+    altcp_err(st.pcb, http_err_cb);
+    const err_t err = altcp_connect(st.pcb, &server_ip, url.port, http_connected_cb);
+    if (err != ERR_OK && st.pcb) {
+        altcp_arg(st.pcb, nullptr);
+        altcp_err(st.pcb, nullptr);
+        altcp_abort(st.pcb);
+        st.pcb = nullptr;
+    }
+    cyw43_arch_lwip_end();
+
+    if (err != ERR_OK) {
+        out_lwip_err = static_cast<int>(err);
+        return false;
+    }
+
+    wait_until_or_timeout([&]() { return st.finished; }, 3000);
+    out_rtt_ms = to_ms_since_boot(get_absolute_time()) - start_ms;
+    if (st.failed) out_lwip_err = st.lwip_err;
+
+    cyw43_arch_lwip_begin();
+    close_altcp_safely(st.pcb);
+    cyw43_arch_lwip_end();
+
+    return st.finished && !st.failed;
 }
 
 } // namespace logger

@@ -4,7 +4,9 @@
 #include "log.hpp"
 #include "runtime_config.hpp"
 
+#include "lwip/dns.h"
 #include "lwip/ip4_addr.h"
+#include "lwip/ip_addr.h"
 #include "lwip/netif.h"
 #include "pico/cyw43_arch.h"
 #include "pico/stdlib.h"
@@ -75,9 +77,18 @@ void WifiManager::get_status(WifiStatusInfo& out) const {
     out.connected = (out.link_code == CYW43_LINK_UP);
 
     if (out.connected) {
+        cyw43_arch_lwip_begin();
         if (netif_default) {
             ip4addr_ntoa_r(netif_ip4_addr(netif_default), out.ip_str, sizeof(out.ip_str));
+            ip4addr_ntoa_r(netif_ip4_netmask(netif_default), out.netmask_str, sizeof(out.netmask_str));
+            ip4addr_ntoa_r(netif_ip4_gw(netif_default), out.gw_str, sizeof(out.gw_str));
         }
+        const ip_addr_t* dns0 = dns_getserver(0);
+        if (dns0) {
+            ipaddr_ntoa_r(dns0, out.dns_str, sizeof(out.dns_str));
+        }
+        cyw43_arch_lwip_end();
+
         int32_t rssi = 0;
         if (cyw43_wifi_get_rssi(&cyw43_state, &rssi) == 0) {
             out.rssi_dbm = rssi;

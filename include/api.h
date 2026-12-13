@@ -5,6 +5,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "diag.hpp"
 
 #include <array>
 #include <cstddef>
@@ -49,5 +50,13 @@ bool api_upload_records(const MeasurementRecord* records,
                         uint32_t error_flags,
                         const char* push_url,
                         const char* auth_token);
+
+const SntpDiagState& api_last_sntp_diag();
+const HttpDiagState& api_last_http_diag();
+bool api_probe_tcp(const char* push_url,
+                   char* out_ip,
+                   size_t ip_cap,
+                   int& out_lwip_err,
+                   uint32_t& out_rtt_ms);
 
 } // namespace logger

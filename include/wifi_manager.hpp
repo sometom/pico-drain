@@ -11,16 +11,19 @@ namespace logger {
 class RuntimeConfig;
 
 struct WifiStatusInfo {
-    bool        initialized = false;
-    bool        connected   = false;
-    const char* state_name  = "uninitialized";
-    const char* link_name   = "unknown";
-    int         link_code   = 0;
-    int32_t     rssi_dbm    = 0;
-    bool        has_rssi    = false;
-    char        ip_str[16]  = "0.0.0.0";
-    uint32_t    retry_in_ms = 0;
-    uint32_t    backoff_ms  = 0;
+    bool        initialized    = false;
+    bool        connected      = false;
+    const char* state_name     = "uninitialized";
+    const char* link_name      = "unknown";
+    int         link_code      = 0;
+    int32_t     rssi_dbm       = 0;
+    bool        has_rssi       = false;
+    char        ip_str[16]     = "0.0.0.0";
+    char        netmask_str[16] = "0.0.0.0";
+    char        gw_str[16]     = "0.0.0.0";
+    char        dns_str[40]    = "0.0.0.0";
+    uint32_t    retry_in_ms    = 0;
+    uint32_t    backoff_ms     = 0;
 };
 
 class WifiManager {

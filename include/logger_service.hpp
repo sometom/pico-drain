@@ -22,6 +22,7 @@ public:
 
     bool upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us);
     void store_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us);
+    bool seed_clock_from_wifi();
 
     size_t flush_pending_storage();
     bool backlog_retry_allowed() const { return backlog_retry_allowed_; }

@@ -1,7 +1,9 @@
 #include "api.h"
 #include "config.hpp"
+#include "diag.hpp"
 #include "error_flags.hpp"
 #include "logger_service.hpp"
+#include "pin_finder_meta.hpp"
 #include "pulse_counter.hpp"
 #include "rtc_manager.hpp"
 #include "runtime_config.hpp"
@@ -120,6 +122,9 @@ int host_getchar_stub() {
 
 namespace logger {
 
+static SntpDiagState g_stub_sntp_diag{};
+static HttpDiagState g_stub_http_diag{};
+
 bool WifiManager::init(const RuntimeConfig* config) {
     config_ = config;
     initialized_ = true;
@@ -137,11 +142,32 @@ void WifiManager::get_status(WifiStatusInfo& out) const {
     out.link_name = g_wifi_connected ? "UP" : "DOWN";
     out.link_code = g_wifi_connected ? 3 : 0;
     std::snprintf(out.ip_str, sizeof(out.ip_str), "%s", g_wifi_connected ? "192.168.1.42" : "0.0.0.0");
+    std::snprintf(out.netmask_str, sizeof(out.netmask_str), "%s", g_wifi_connected ? "255.255.255.0" : "0.0.0.0");
+    std::snprintf(out.gw_str, sizeof(out.gw_str), "%s", g_wifi_connected ? "192.168.1.1" : "0.0.0.0");
+    std::snprintf(out.dns_str, sizeof(out.dns_str), "%s", g_wifi_connected ? "192.168.1.1" : "0.0.0.0");
+}
+
+const SntpDiagState& api_last_sntp_diag() {
+    return g_stub_sntp_diag;
+}
+
+const HttpDiagState& api_last_http_diag() {
+    return g_stub_http_diag;
 }
 
 bool api_get_wifi_timestamp(uint64_t& out_epoch) {
-    if (!g_api_online || !g_sntp_online) return false;
+    ++g_stub_sntp_diag.attempt_count;
+    g_stub_sntp_diag.last_attempt_uptime_s = static_cast<uint32_t>(host_sim::g_time_us / 1000000ULL);
+    if (!g_api_online || !g_sntp_online) {
+        g_stub_sntp_diag.last_err = NetStageError::SntpTimeout;
+        return false;
+    }
     out_epoch = g_network_epoch;
+    ++g_stub_sntp_diag.success_count;
+    g_stub_sntp_diag.last_err = NetStageError::Ok;
+    g_stub_sntp_diag.last_success_uptime_s = g_stub_sntp_diag.last_attempt_uptime_s;
+    g_stub_sntp_diag.last_epoch = out_epoch;
+    std::snprintf(g_stub_sntp_diag.resolved_ip, sizeof(g_stub_sntp_diag.resolved_ip), "129.6.15.28");
     return true;
 }
 
@@ -151,7 +177,12 @@ bool api_upload_records(const MeasurementRecord* records,
                         uint32_t error_flags,
                         const char* push_url,
                         const char* auth_token) {
-    if (!g_api_online) return false;
+    g_stub_http_diag.last_attempt_uptime_s = static_cast<uint32_t>(host_sim::g_time_us / 1000000ULL);
+    if (!g_api_online) {
+        g_stub_http_diag.last_err = NetStageError::HttpConnectErr;
+        g_stub_http_diag.last_status = 0;
+        return false;
+    }
     g_last_device_id   = device_id ? device_id : "";
     g_last_error_flags = error_flags;
     g_batch_error_flags.push_back(error_flags);
@@ -163,7 +194,22 @@ bool api_upload_records(const MeasurementRecord* records,
         r.counters  = records[i].counters;
         g_db_rows.push_back(r);
     }
+    g_stub_http_diag.last_err = NetStageError::Ok;
+    g_stub_http_diag.last_status = 200;
     return true;
+}
+
+bool api_probe_tcp(const char* /*push_url*/,
+                   char* out_ip,
+                   size_t ip_cap,
+                   int& out_lwip_err,
+                   uint32_t& out_rtt_ms) {
+    if (out_ip && ip_cap > 0) {
+        std::snprintf(out_ip, ip_cap, "%s", g_api_online ? "192.168.1.10" : "0.0.0.0");
+    }
+    out_lwip_err = g_api_online ? 0 : -14;
+    out_rtt_ms = 5;
+    return g_api_online;
 }
 
 } // namespace logger
@@ -611,8 +657,8 @@ static void test_serial_cli() {
     assert(std::strcmp(logger::format_israel_time(1792882800ULL, il_buf, sizeof(il_buf)),
                        "2026-10-25 01:00:00 IST") == 0);
 
-    // Exercise rtc, status, and data output with local Israel time
-    feed_cli(cli, "rtc\nstatus\n");
+    // Exercise rtc, status, and debug CLI output with Israel time & diagnostics
+    feed_cli(cli, "rtc\nstatus\ndebug\n? debug\n");
 
     // 5) ? <topic>, logs on/off, data clear CONFIRM, config clear
     feed_cli(cli, "? wifi\n?  api\nhelp   rtc\n");
@@ -709,6 +755,69 @@ static void test_upload_retry_and_batching() {
     assert(g_db_rows.size() == 23);
 }
 
+static void test_wifi_clock_seed_breadcrumbs_and_pin_finder() {
+    std::memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
+    logger::error_flags_clear_all();
+    host_sim::g_ds3231_present = true;
+    host_sim::g_ds3231_osf     = true;
+    host_sim::g_ds3231_epoch   = 0;
+    host_sim::g_aon_epoch      = 120ULL;
+    host_sim::g_time_us        = 42000000ULL;
+
+    // 1) Watchdog crash-breadcrumb capture & stage tracking
+    watchdog_hw->scratch[1] = 2;
+    watchdog_hw->scratch[2] = static_cast<uint32_t>(logger::BootStage::SntpDns);
+    watchdog_hw->scratch[3] = 95;
+    logger::diag_capture_boot_reset(true);
+    const auto& bc = logger::diag_crash_breadcrumb();
+    assert(bc.reboot_was_watchdog);
+    assert(bc.wdt_count == 2);
+    assert(bc.last_stage == static_cast<uint32_t>(logger::BootStage::SntpDns));
+    assert(bc.last_uptime_s == 95);
+    assert(std::strcmp(logger::boot_stage_name(bc.last_stage), "SntpDns") == 0);
+    logger::diag_set_stage(logger::BootStage::MainLoop);
+    assert(watchdog_hw->scratch[2] == static_cast<uint32_t>(logger::BootStage::MainLoop));
+    assert(watchdog_hw->scratch[3] == 42);
+
+    // 2) seed_clock_from_wifi() seeds DS3231 + AON on Wi-Fi connect and latches ERR_SNTP_FAILED on failure
+    logger::RuntimeConfig cfg;
+    cfg.init();
+    logger::FlashStorage storage;
+    storage.init();
+    logger::RtcManager rtc;
+    rtc.init();
+    logger::LoggerService service(rtc, storage, cfg);
+
+    g_api_online = true;
+    g_sntp_online = false;
+    assert(!service.seed_clock_from_wifi());
+    assert((logger::error_flags_get() & logger::ERR_SNTP_FAILED) != 0);
+
+    logger::error_flags_clear_all();
+    g_sntp_online = true;
+    g_network_epoch = 1774569600ULL;
+    assert(service.seed_clock_from_wifi());
+    assert(host_sim::g_ds3231_epoch == 1774569600ULL);
+    assert(host_sim::g_aon_epoch == 1774569600ULL);
+    assert(!host_sim::g_ds3231_osf);
+
+    // 3) Pin finder covers all 26 user header GPIOs (excluding CYW43 GP23,24,25,29) & classifies I2C pairs
+    assert(logger::USER_HEADER_GPIOS.size() == 26);
+    for (uint8_t g : logger::USER_HEADER_GPIOS) {
+        assert(g != 23 && g != 24 && g != 25 && g != 29);
+        assert(logger::physical_header_pin(g) >= 1 && logger::physical_header_pin(g) <= 34);
+    }
+    assert(logger::physical_header_pin(20) == 26);
+    assert(logger::physical_header_pin(21) == 27);
+    assert(logger::classify_i2c_pair(20, 21) == logger::I2cPairCompat::HardwareI2c0);
+    assert(logger::classify_i2c_pair(21, 20) == logger::I2cPairCompat::SwappedI2c0);
+    assert(logger::classify_i2c_pair(26, 27) == logger::I2cPairCompat::HardwareI2c1);
+    assert(logger::classify_i2c_pair(27, 26) == logger::I2cPairCompat::SwappedI2c1);
+    assert(logger::classify_i2c_pair(22, 28) == logger::I2cPairCompat::NonHardware);
+    assert(logger::i2c_pair_lysimeter_conflict_mask(20, 21) == 0);
+    assert(logger::i2c_pair_lysimeter_conflict_mask(2, 3) == 0x0003u);
+}
+
 int main() {
     test_pio_dma_debounce_16ch();
     test_runtime_config_and_url_parser();
@@ -716,6 +825,7 @@ int main() {
     test_rtc_sync_and_logger_service();
     test_serial_cli();
     test_upload_retry_and_batching();
-    std::printf("ALL HOST TESTS PASSED (16ch PIO+DMA filter, error_flags bitmap, runtime Flash config, Flash SoA, conditional RTC sync, HTTPS upload, Serial CLI)\n");
+    test_wifi_clock_seed_breadcrumbs_and_pin_finder();
+    std::printf("ALL HOST TESTS PASSED (16ch PIO+DMA filter, error_flags bitmap, runtime Flash config, Flash SoA, conditional RTC sync, HTTPS upload, Serial CLI, Debug/PinFinder)\n");
     return 0;
 }

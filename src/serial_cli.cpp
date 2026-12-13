@@ -1,6 +1,7 @@
 #include "serial_cli.hpp"
 #include "api.h"
 #include "config.hpp"
+#include "diag.hpp"
 #include "error_flags.hpp"
 #include "log.hpp"
 #include "pulse_counter.hpp"
@@ -418,6 +419,12 @@ void SerialCli::handle_line(char* raw_line) {
         } else {
             print_status();
         }
+    } else if (std::strcmp(verb, "debug") == 0) {
+        if (next_token(cursor)) {
+            std::printf("Error: Usage 'debug'.\n");
+        } else {
+            print_debug();
+        }
     } else if (std::strcmp(verb, "config") == 0) {
         char* sub = next_token(cursor);
         if (!sub) {
@@ -726,10 +733,11 @@ void SerialCli::print_help(const char* topic) const {
                 static_cast<unsigned long>(config_.interval_seconds()));
             return;
         }
-        if (std::strcmp(topic, "logs") == 0 || std::strcmp(topic, "status") == 0) {
+        if (std::strcmp(topic, "logs") == 0 || std::strcmp(topic, "status") == 0 || std::strcmp(topic, "debug") == 0) {
             std::printf(
-                "=== Help: Status & Serial Logs ===\n"
+                "=== Help: Status, Debug & Serial Logs ===\n"
                 "  status                   Show uptime, Wi-Fi, Flash queue, Core 1 beat, WDT, error_flags, live tips.\n"
+                "  debug                    Print full system diagnostics (WDT breadcrumb, IP/GW/DNS, SNTP/TCP probes, I2C0 & GPIOs).\n"
                 "  logs off                 Pause background [TAG] log lines while typing commands.\n"
                 "  logs on                  Resume background [TAG] log lines.\n"
                 "Note: Interactive prompts (wifi set / api set) auto-pause logs until finished.\n");
@@ -762,6 +770,7 @@ void SerialCli::print_help(const char* topic) const {
     std::printf(
         "Status & Wi-Fi Diagnostics:\n"
         "  status              Uptime, Wi-Fi, Flash queue, Core 1 heartbeat, WDT & live counts\n"
+        "  debug               Full system debug: WDT breadcrumb, IP/GW/DNS, SNTP/TCP probes, I2C & GPIOs\n"
         "  wifi state          Live CYW43 link state/code, IPv4, RSSI (dBm) & retry backoff\n"
         "  wifi reconnect      Force an immediate Wi-Fi reconnect\n\n"
         "Stored Flash Measurements:\n"
@@ -870,6 +879,160 @@ void SerialCli::print_status() const {
         static_cast<unsigned long>(watchdog_hw->scratch[1]),
         format_error_flags(flags, flags_buf, sizeof(flags_buf)),
         format_counters(live, counts_buf, sizeof(counts_buf)));
+}
+
+void SerialCli::print_debug() const {
+    watchdog_update();
+    const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    const uint64_t uptime_s = time_us_64() / 1000000ULL;
+    const int32_t c1_age_signed = static_cast<int32_t>(now_ms - pulse_counter_core1_heartbeat_ms());
+    const uint32_t c1_age = (c1_age_signed > 0) ? static_cast<uint32_t>(c1_age_signed) : 0u;
+    const auto& bc = diag_crash_breadcrumb();
+
+    std::printf("=== System Debug Report ===\n");
+    std::printf("  Reset Cause  : %s (WDT resets=%lu, magic=0x%08lX)\n",
+                bc.reboot_was_watchdog ? "WATCHDOG_REBOOT" : "POWER_ON_OR_NORMAL",
+                static_cast<unsigned long>(bc.wdt_count),
+                static_cast<unsigned long>(watchdog_hw->scratch[0]));
+    if (bc.last_stage != 0) {
+        std::printf("  Prior Stage  : %s @ %lu s\n",
+                    boot_stage_name(bc.last_stage),
+                    static_cast<unsigned long>(bc.last_uptime_s));
+    } else {
+        std::printf("  Prior Stage  : none\n");
+    }
+    std::printf("  Uptime / C1  : %llu s | Core1 beat %lu ms ago | Core0 stack free~%lu B\n",
+                static_cast<unsigned long long>(uptime_s),
+                static_cast<unsigned long>(c1_age),
+                static_cast<unsigned long>(diag_estimate_stack_free_bytes()));
+    std::printf("  Config       : %s | id=%s | interval=%lu s (next in %lu s)\n",
+                config_.is_from_flash() ? "Flash" : "Defaults",
+                config_.device_id(),
+                static_cast<unsigned long>(config_.interval_seconds()),
+                static_cast<unsigned long>(pulse_counter_next_snapshot_in_seconds()));
+
+    WifiStatusInfo wst{};
+    wifi_.get_status(wst);
+    std::printf("  Wi-Fi        : %s | link=%s (%d) | SSID=%s\n",
+                wst.state_name, wst.link_name, wst.link_code, config_.wifi_ssid());
+    std::printf("  IP / GW / DNS: %s / %s | GW=%s | DNS=%s",
+                wst.ip_str, wst.netmask_str, wst.gw_str, wst.dns_str);
+    if (wst.has_rssi) {
+        std::printf(" | RSSI=%ld dBm\n", static_cast<long>(wst.rssi_dbm));
+    } else {
+        std::printf("\n");
+    }
+
+    const uint64_t aon_epoch = rtc_.read_aon_epoch();
+    uint64_t ds_epoch = 0;
+    bool ds_osf = false;
+    const bool ds_ok = rtc_.read_ds3231_raw(ds_epoch, ds_osf);
+    const Ds3231Status ds_st = rtc_.ds3231_status();
+    char aon_il[32];
+    char ds_il[32];
+    std::printf("  Internal AON : epoch=%llu (%s)\n",
+                static_cast<unsigned long long>(aon_epoch),
+                format_israel_time(aon_epoch, aon_il, sizeof(aon_il)));
+    if (ds_ok) {
+        std::printf("  DS3231 (I2C0): epoch=%llu (%s) | OSF=%s | status=%u\n",
+                    static_cast<unsigned long long>(ds_epoch),
+                    format_israel_time(ds_epoch, ds_il, sizeof(ds_il)),
+                    ds_osf ? "SET" : "ok",
+                    static_cast<unsigned>(ds_st));
+    } else {
+        std::printf("  DS3231 (I2C0): UNREACHABLE (status=%u)\n", static_cast<unsigned>(ds_st));
+    }
+
+    bool sda_high = false;
+    bool scl_high = false;
+    rtc_.sample_i2c_pin_levels(sda_high, scl_high);
+    const bool ack_ok = rtc_.probe_ds3231_ack();
+    std::printf("  I2C0 Pins    : SDA=GP%u SCL=GP%u (addr=0x%02X) | idle: SDA=%s SCL=%s | ACK=%s\n",
+                static_cast<unsigned>(DS3231_I2C_SDA_PIN),
+                static_cast<unsigned>(DS3231_I2C_SCL_PIN),
+                static_cast<unsigned>(DS3231_I2C_ADDR),
+                sda_high ? "HIGH" : "LOW!",
+                scl_high ? "HIGH" : "LOW!",
+                ack_ok ? "OK" : "NACK");
+
+    const auto& sntp = api_last_sntp_diag();
+    const auto& http = api_last_http_diag();
+    std::printf("  SNTP History : %s:%u | tries=%lu ok=%lu | err=%s (lwip=%d) | ip=%s | last=@%lus ok=@%lus\n",
+                API_NTP_SERVER_HOST,
+                static_cast<unsigned>(API_NTP_SERVER_PORT),
+                static_cast<unsigned long>(sntp.attempt_count),
+                static_cast<unsigned long>(sntp.success_count),
+                net_stage_err_name(sntp.last_err),
+                sntp.last_lwip_err,
+                sntp.resolved_ip,
+                static_cast<unsigned long>(sntp.last_attempt_uptime_s),
+                static_cast<unsigned long>(sntp.last_success_uptime_s));
+    std::printf("  HTTP History : %s | err=%s status=%d lwip=%d | ip=%s | last=@%lus\n",
+                config_.push_url(),
+                net_stage_err_name(http.last_err),
+                http.last_status,
+                http.last_lwip_err,
+                http.resolved_ip,
+                static_cast<unsigned long>(http.last_attempt_uptime_s));
+
+    if (wst.connected) {
+        std::printf("  Live Probes  : running SNTP & Push TCP checks...\n");
+        std::fflush(stdout);
+        watchdog_update();
+
+        uint64_t live_epoch = 0;
+        if (api_get_wifi_timestamp(live_epoch)) {
+            char live_il[32];
+            const auto& sntp_after = api_last_sntp_diag();
+            std::printf("    Live SNTP  : OK epoch=%llu (%s) via %s\n",
+                        static_cast<unsigned long long>(live_epoch),
+                        format_israel_time(live_epoch, live_il, sizeof(live_il)),
+                        sntp_after.resolved_ip);
+        } else {
+            const auto& sntp_after = api_last_sntp_diag();
+            std::printf("    Live SNTP  : FAILED err=%s (lwip=%d, ip=%s)\n",
+                        net_stage_err_name(sntp_after.last_err),
+                        sntp_after.last_lwip_err,
+                        sntp_after.resolved_ip);
+        }
+
+        watchdog_update();
+        char tcp_ip[40]{};
+        int tcp_err = 0;
+        uint32_t tcp_rtt = 0;
+        if (api_probe_tcp(config_.push_url(), tcp_ip, sizeof(tcp_ip), tcp_err, tcp_rtt)) {
+            std::printf("    Live TCP   : OK (%s, rtt=%lu ms)\n",
+                        tcp_ip, static_cast<unsigned long>(tcp_rtt));
+        } else {
+            std::printf("    Live TCP   : FAILED (ip=%s, lwip=%d)\n", tcp_ip, tcp_err);
+        }
+    } else {
+        std::printf("  Live Probes  : skipped (Wi-Fi disconnected)\n");
+    }
+
+    const uint16_t raw_low = pulse_counter_raw_low_mask();
+    const uint16_t stuck_low = pulse_counter_stuck_low_mask();
+    char pin_str[40]{};
+    for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
+        pin_str[ch] = (raw_low & (1u << ch)) ? 'L' : 'H';
+    }
+    pin_str[NUM_CHANNELS] = '\0';
+
+    char counts_buf[96];
+    char flags_buf[128];
+    std::array<uint16_t, NUM_CHANNELS> live{};
+    pulse_counter_peek(live);
+    const uint32_t flags = service_.current_error_flags();
+    std::printf("  Queues       : RAM=%zu/%zu | Flash=%lu/%lu (tail=%lu)\n",
+                pulse_counter_queue_depth(),
+                SNAPSHOT_QUEUE_CAPACITY,
+                static_cast<unsigned long>(storage_.pending_count()),
+                static_cast<unsigned long>(STORAGE_CAPACITY),
+                static_cast<unsigned long>(storage_.tail_index()));
+    std::printf("  Error Flags  : %s\n", format_error_flags(flags, flags_buf, sizeof(flags_buf)));
+    std::printf("  Channels H/L : [0..15]=%s (stuck_mask=0x%04X)\n",
+                pin_str, static_cast<unsigned>(stuck_low));
+    std::printf("  Live Counts  : %s\n", format_counters(live, counts_buf, sizeof(counts_buf)));
 }
 
 void SerialCli::print_data(size_t limit) const {

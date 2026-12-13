@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "diag.hpp"
 #include "error_flags.hpp"
 #include "log.hpp"
 #include "logger_service.hpp"
@@ -25,12 +26,22 @@ int main() {
     if (watchdog_hw->scratch[0] != WDT_SCRATCH_MAGIC) {
         watchdog_hw->scratch[0] = WDT_SCRATCH_MAGIC;
         watchdog_hw->scratch[1] = 0;
+        watchdog_hw->scratch[2] = 0;
+        watchdog_hw->scratch[3] = 0;
     }
-    if (watchdog_caused_reboot()) {
+    const bool wdt_reboot = watchdog_caused_reboot();
+    if (wdt_reboot) {
         watchdog_hw->scratch[1] = watchdog_hw->scratch[1] + 1;
         logger::error_flags_set(logger::ERR_WDT_REBOOT);
-        logger::log_line("BOOT", "Recovered via hardware watchdog reset (count=%lu)",
-                         static_cast<unsigned long>(watchdog_hw->scratch[1]));
+    }
+    logger::diag_capture_boot_reset(wdt_reboot);
+    logger::diag_set_stage(logger::BootStage::Boot);
+    if (wdt_reboot) {
+        const auto& bc = logger::diag_crash_breadcrumb();
+        logger::log_line("BOOT", "Recovered via hardware watchdog reset (count=%lu, last=%s @ %lu s)",
+                         static_cast<unsigned long>(bc.wdt_count),
+                         logger::boot_stage_name(bc.last_stage),
+                         static_cast<unsigned long>(bc.last_uptime_s));
     }
     static logger::RuntimeConfig config;
     config.init();
@@ -86,6 +97,7 @@ int main() {
                              static_cast<long>(beat_age_ms));
         }
 
+        logger::diag_set_stage(logger::BootStage::MainLoop);
         cli.poll();
         wifi.poll();
 
@@ -110,8 +122,13 @@ int main() {
         }
 
         const bool online_now = wifi.is_connected();
-        if (online_now && !prev_online && !attempted_upload_this_tick && storage.pending_count() > 0) {
-            service.flush_pending_storage();
+        if (online_now && !prev_online) {
+            if (!attempted_upload_this_tick) {
+                service.seed_clock_from_wifi();
+                if (storage.pending_count() > 0) {
+                    service.flush_pending_storage();
+                }
+            }
             last_backlog_attempt_ms = to_ms_since_boot(get_absolute_time());
         } else if (online_now && service.backlog_retry_allowed() &&
                    (now_ms - last_backlog_attempt_ms) >= 5000) {

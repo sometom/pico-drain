@@ -58,3 +58,29 @@ target_link_libraries(drainage_logger
 pico_enable_stdio_usb(drainage_logger 1)
 pico_enable_stdio_uart(drainage_logger 0)
 pico_add_extra_outputs(drainage_logger)
+
+add_executable(rtc_pin_finder
+    src/rtc_pin_finder_main.cpp
+)
+
+target_include_directories(rtc_pin_finder PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/include
+)
+
+target_compile_options(rtc_pin_finder PRIVATE
+    -Wall -Wextra -Werror=return-type
+)
+
+target_compile_definitions(rtc_pin_finder PRIVATE
+    PICO_STACK_SIZE=0x1000
+)
+
+target_link_libraries(rtc_pin_finder
+    pico_stdlib
+    hardware_gpio
+    hardware_timer
+)
+
+pico_enable_stdio_usb(rtc_pin_finder 1)
+pico_enable_stdio_uart(rtc_pin_finder 0)
+pico_add_extra_outputs(rtc_pin_finder)

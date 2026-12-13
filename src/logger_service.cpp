@@ -1,5 +1,6 @@
 #include "logger_service.hpp"
 #include "api.h"
+#include "diag.hpp"
 #include "error_flags.hpp"
 #include "log.hpp"
 #include "pulse_counter.hpp"
@@ -38,7 +39,9 @@ void LoggerService::store_data(const std::array<uint16_t, NUM_CHANNELS>& arr, ui
      *    and rotated across 25 chunks for wear-leveling) to endure reboots and
      *    multi-day outages at minimum storage size (40 bytes per record).
      */
+    diag_set_stage(BootStage::RtcI2c);
     const uint64_t epoch_ts = rtc_.sample_epoch();
+    diag_set_stage(BootStage::FlashIo);
     if (storage_.append(epoch_ts, arr)) {
         log_line("STORE", "Saved offline record epoch=%llu (pending=%lu/%lu)",
                  static_cast<unsigned long long>(epoch_ts),
@@ -48,6 +51,19 @@ void LoggerService::store_data(const std::array<uint16_t, NUM_CHANNELS>& arr, ui
         log_line("STORE", "Flash storage full; dropped record epoch=%llu",
                  static_cast<unsigned long long>(epoch_ts));
     }
+}
+
+bool LoggerService::seed_clock_from_wifi() {
+    uint64_t wifi_epoch = 0;
+    if (api_get_wifi_timestamp(wifi_epoch)) {
+        diag_set_stage(BootStage::RtcI2c);
+        rtc_.sync_from_network(wifi_epoch);
+        return true;
+    }
+    error_flags_set(ERR_SNTP_FAILED);
+    log_line("TIME", "Wi-Fi connect SNTP seed failed (%s); using local clock",
+             net_stage_err_name(api_last_sntp_diag().last_err));
+    return false;
 }
 
 bool LoggerService::upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us) {
@@ -83,6 +99,7 @@ bool LoggerService::upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, u
         backlog_retry_allowed_ = false;
         log_line("UPLOAD", "Upload failed for epoch=%llu; storing offline",
                  static_cast<unsigned long long>(record_epoch));
+        diag_set_stage(BootStage::FlashIo);
         if (storage_.append(record_epoch, arr)) {
             log_line("STORE", "Saved offline record epoch=%llu (pending=%lu/%lu)",
                      static_cast<unsigned long long>(record_epoch),
@@ -124,6 +141,7 @@ size_t LoggerService::flush_pending_storage() {
     if (api_upload_records(records_, count, config_.device_id(), flags,
                            config_.push_url(), config_.api_token())) {
         error_flags_clear_all();
+        diag_set_stage(BootStage::FlashIo);
         for (size_t i = 0; i < count; ++i) {
             storage_.mark_deleted(batch_recs_[i].slot_index);
         }

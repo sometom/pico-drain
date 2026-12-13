@@ -26,5 +26,9 @@ void pulse_counter_enqueue_snapshot(const IntervalSnapshot& snap);
 bool pulse_counter_pop_snapshot(IntervalSnapshot& out_snapshot);
 uint32_t pulse_counter_core1_heartbeat_ms();
 bool pulse_counter_any_stuck_low();
+uint32_t pulse_counter_next_snapshot_in_seconds();
+size_t pulse_counter_queue_depth();
+uint16_t pulse_counter_stuck_low_mask();
+uint16_t pulse_counter_raw_low_mask();
 
 } // namespace logger

@@ -14,7 +14,7 @@ configure:
 
 build: configure
 	cmake --build $(BUILD_DIR) -j$(JOBS)
-	@echo "UF2 generated at $(BUILD_DIR)/drainage_logger.uf2"
+	@echo "UF2s generated at $(BUILD_DIR)/drainage_logger.uf2 and $(BUILD_DIR)/rtc_pin_finder.uf2"
 
 flash: build
 	picotool load -f $(BUILD_DIR)/drainage_logger.uf2

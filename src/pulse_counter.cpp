@@ -38,6 +38,7 @@ std::atomic<uint8_t>  g_ready_mask{0}; // bit 0 = buf A ready, bit 1 = buf B rea
 std::atomic<uint32_t> g_core1_last_beat_ms{0};
 std::atomic<uint32_t> g_interval_seconds{DIFF_SECONDS};
 std::atomic<uint32_t> g_interval_gen{0};
+std::atomic<uint32_t> g_next_capture_s{DIFF_SECONDS};
 
 IntervalSnapshot g_queue[SNAPSHOT_QUEUE_CAPACITY];
 size_t g_q_head  = 0;
@@ -105,6 +106,9 @@ void pulse_counter_init() {
     g_sample_tick_ms = 0;
     g_q_head = g_q_tail = g_q_count = 0;
     g_ready_mask.store(0, std::memory_order_release);
+    g_next_capture_s.store(
+        static_cast<uint32_t>(time_us_64() / 1000000ULL) + g_interval_seconds.load(std::memory_order_acquire),
+        std::memory_order_release);
 
     for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
         const uint8_t pin = CHANNEL_GPIOS[ch];
@@ -231,17 +235,44 @@ uint32_t pulse_counter_core1_heartbeat_ms() {
 }
 
 bool pulse_counter_any_stuck_low() {
-    if (!g_counter_lock) return false;
+    return pulse_counter_stuck_low_mask() != 0;
+}
+
+uint16_t pulse_counter_stuck_low_mask() {
+    if (!g_counter_lock) return 0;
     const uint32_t saved_irq = spin_lock_blocking(g_counter_lock);
-    bool stuck = false;
+    uint16_t mask = 0;
     for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
         if (g_continuous_low_ms[ch] >= SWITCH_STUCK_LOW_MS) {
-            stuck = true;
-            break;
+            mask |= static_cast<uint16_t>(1u << ch);
         }
     }
     spin_unlock(g_counter_lock, saved_irq);
-    return stuck;
+    return mask;
+}
+
+uint16_t pulse_counter_raw_low_mask() {
+    uint16_t mask = 0;
+    for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
+        if (!gpio_get(CHANNEL_GPIOS[ch])) {
+            mask |= static_cast<uint16_t>(1u << ch);
+        }
+    }
+    return mask;
+}
+
+size_t pulse_counter_queue_depth() {
+    if (!g_queue_lock) return 0;
+    const uint32_t saved_irq = spin_lock_blocking(g_queue_lock);
+    const size_t n = g_q_count;
+    spin_unlock(g_queue_lock, saved_irq);
+    return n;
+}
+
+uint32_t pulse_counter_next_snapshot_in_seconds() {
+    const uint32_t now_s = static_cast<uint32_t>(time_us_64() / 1000000ULL);
+    const uint32_t target_s = g_next_capture_s.load(std::memory_order_acquire);
+    return (target_s > now_s) ? (target_s - now_s) : 0u;
 }
 
 void pulse_counter_set_interval_seconds(uint32_t interval_sec) {
@@ -261,6 +292,7 @@ void __not_in_flash_func(pulse_counter_core1_entry)() {
     uint32_t local_gen = g_interval_gen.load(std::memory_order_acquire);
     uint64_t interval_us = static_cast<uint64_t>(g_interval_seconds.load(std::memory_order_acquire)) * 1000000ULL;
     uint64_t next_capture_us = time_us_64() + interval_us;
+    g_next_capture_s.store(static_cast<uint32_t>(next_capture_us / 1000000ULL), std::memory_order_release);
 
     while (true) {
         g_core1_last_beat_ms.store(to_ms_since_boot(get_absolute_time()), std::memory_order_release);
@@ -270,6 +302,7 @@ void __not_in_flash_func(pulse_counter_core1_entry)() {
             local_gen = cur_gen;
             interval_us = static_cast<uint64_t>(g_interval_seconds.load(std::memory_order_acquire)) * 1000000ULL;
             next_capture_us = time_us_64() + interval_us;
+            g_next_capture_s.store(static_cast<uint32_t>(next_capture_us / 1000000ULL), std::memory_order_release);
         }
 
         const uint8_t ready = g_ready_mask.exchange(0, std::memory_order_acq_rel);
@@ -291,6 +324,7 @@ void __not_in_flash_func(pulse_counter_core1_entry)() {
             if (next_capture_us <= now_us) {
                 next_capture_us = now_us + interval_us;
             }
+            g_next_capture_s.store(static_cast<uint32_t>(next_capture_us / 1000000ULL), std::memory_order_release);
         }
 
         sleep_ms(2);

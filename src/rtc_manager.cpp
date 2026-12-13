@@ -207,6 +207,22 @@ uint64_t RtcManager::read_aon_epoch() const {
     return static_cast<uint64_t>(ts.tv_sec);
 }
 
+void RtcManager::sample_i2c_pin_levels(bool& out_sda_high, bool& out_scl_high) const {
+    out_sda_high = gpio_get(DS3231_I2C_SDA_PIN);
+    out_scl_high = gpio_get(DS3231_I2C_SCL_PIN);
+}
+
+bool RtcManager::probe_ds3231_ack() const {
+#if USE_EXTERNAL_DS3231_RTC
+    uint8_t reg = 0x0F;
+    uint8_t val = 0;
+    return (i2c_write_timeout_us(i2c0, DS3231_I2C_ADDR, &reg, 1, true, 5000) == 1 &&
+            i2c_read_timeout_us(i2c0, DS3231_I2C_ADDR, &val, 1, false, 5000) == 1);
+#else
+    return false;
+#endif
+}
+
 void RtcManager::write_hw_epoch(uint64_t epoch) const {
     struct timespec ts{static_cast<time_t>(epoch), 0};
     aon_timer_set_time(&ts);

@@ -911,30 +911,6 @@ INDEX_HTML = r"""<!doctype html>
     .tone-err { color: var(--err); }
     .tone-muted { color: var(--text-quiet); }
 
-    /* Single Test Scenario Control Strip */
-    .sim-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 12px 18px;
-    }
-    .sim-controls {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-    }
-    .feedback-line {
-      font-size: 12px;
-      color: var(--text-muted);
-      min-height: 18px;
-    }
-
     /* Charts Grid */
     .charts-grid {
       display: grid;
@@ -1036,39 +1012,18 @@ INDEX_HTML = r"""<!doctype html>
       </div>
     </section>
 
-    <!-- Device Filter, API Setup Copy & Live Clock Strip -->
+    <!-- Device Filter & Live Clock Strip -->
     <section class="utility-bar" aria-label="Device filter and server clock">
       <div class="utility-left">
         <label class="clock-label" for="deviceSelect">Device:</label>
         <select id="deviceSelect" class="input" aria-label="Filter by Device ID">
           <option value="">All Devices</option>
         </select>
-        <button id="btnCopyApiQuick" type="button" class="btn-secondary btn-compact" title="api set http://&lt;LAN_IP&gt;:8080/api">Copy api set</button>
       </div>
       <div class="clock-readout">
         <span class="clock-label">Server UTC:</span>
         <span id="detClockCombined" class="clock-val mono">—</span>
         <button id="btnCopyEpoch" type="button" class="btn-secondary btn-compact">Copy Epoch</button>
-      </div>
-    </section>
-
-    <!-- Single Test Ingestion Control -->
-    <section class="sim-bar" aria-label="Debug payload simulator">
-      <div>
-        <strong>Test Ingestion Scenarios</strong>
-        <div id="statusFeedback" class="feedback-line">Ready</div>
-      </div>
-      <div class="sim-controls">
-        <select id="simScenario" class="input" aria-label="Simulation scenario">
-          <option value="nominal">Nominal Synced Interval (Flags 0)</option>
-          <option value="dead_battery_1970">Dead Battery + SNTP Fail + 1970 (Flags 5)</option>
-          <option value="watchdog_stuck_switch">Watchdog + Switch Stuck LOW (Flags 272)</option>
-          <option value="i2c_unreachable">DS3231 I2C Unreachable (Flags 2)</option>
-          <option value="backlog_recovery">3-Record Offline Backlog Batch</option>
-          <option value="random_with_epoch">Random Counters + Random Epoch</option>
-          <option value="random_no_epoch">Random Counters (Current Epoch)</option>
-        </select>
-        <button id="btnRunScenario" type="button" class="btn-secondary">Send Test Batch</button>
       </div>
     </section>
 
@@ -1138,7 +1093,6 @@ INDEX_HTML = r"""<!doctype html>
         ifaceSelect: document.getElementById("ifaceSelect"),
         cliSnippet: document.getElementById("cliSnippet"),
         btnCopyCli: document.getElementById("btnCopyCli"),
-        btnCopyApiQuick: document.getElementById("btnCopyApiQuick"),
         detAuthMode: document.getElementById("detAuthMode"),
         detClockCombined: document.getElementById("detClockCombined"),
         btnCopyEpoch: document.getElementById("btnCopyEpoch"),
@@ -1148,10 +1102,7 @@ INDEX_HTML = r"""<!doctype html>
         trendChart: document.getElementById("trendChart"),
         trendReadout: document.getElementById("trendReadout"),
         tableContainer: document.getElementById("tableContainer"),
-        statusFeedback: document.getElementById("statusFeedback"),
-        simScenario: document.getElementById("simScenario"),
         btnAutoRefresh: document.getElementById("btnAutoRefresh"),
-        btnRunScenario: document.getElementById("btnRunScenario"),
       };
 
       function setDrawerOpen(drawer, toggleBtn, open) {
@@ -1177,11 +1128,10 @@ INDEX_HTML = r"""<!doctype html>
         return { text: `● Nominal (${driftSec}s)`, cls: "tone-ok" };
       }
 
-      function copyText(text, btn, defaultLabel, feedbackLabel) {
+      function copyText(text, btn, defaultLabel) {
         if (!text) return;
         const done = () => {
           btn.textContent = "Copied";
-          el.statusFeedback.textContent = `Copied ${feedbackLabel}: ${text}`;
           setTimeout(() => { btn.textContent = defaultLabel; }, 1500);
         };
         const fallbackCopy = () => {
@@ -1249,7 +1199,6 @@ INDEX_HTML = r"""<!doctype html>
           ? `api set ${state.selectedUrl} <TOKEN>`
           : `api set ${state.selectedUrl}`;
         el.cliSnippet.textContent = cmd;
-        el.btnCopyApiQuick.title = cmd;
         el.detAuthMode.textContent = serverInfo.token_required ? "Bearer token required" : "Open (no token)";
 
         if (typeof serverInfo.server_epoch === "number" && serverInfo.server_epoch > 0) {
@@ -1388,7 +1337,7 @@ INDEX_HTML = r"""<!doctype html>
         if (!records || records.length === 0) {
           const empty = document.createElement("div");
           empty.className = "empty-state";
-          empty.textContent = "No intervals received yet. Open Pico Setup to configure your Pico 2 W or send a test batch.";
+          empty.textContent = "No intervals received yet. Open Pico Setup to configure your Pico 2 W.";
           el.tableContainer.appendChild(empty);
           return;
         }
@@ -1485,22 +1434,7 @@ INDEX_HTML = r"""<!doctype html>
           renderTrendChart(data.records);
           renderTable(data.records);
         } catch (err) {
-          el.statusFeedback.textContent = `Fetch error: ${err.message}`;
-        }
-      }
-
-      async function triggerSimulation(scenario) {
-        try {
-          const res = await fetch("/monitor/simulate", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ scenario }),
-          });
-          const out = await res.json();
-          el.statusFeedback.textContent = `Simulated (${scenario}): inserted=${out.inserted}, error_flags=${out.error_flags} (${out.error_flags_label}), clock_warnings=${out.clock_warnings}`;
-          await fetchRecords();
-        } catch (err) {
-          el.statusFeedback.textContent = `Simulation error: ${err.message}`;
+          console.warn("Fetch error:", err);
         }
       }
 
@@ -1518,19 +1452,14 @@ INDEX_HTML = r"""<!doctype html>
           ? `api set ${state.selectedUrl} <TOKEN>`
           : `api set ${state.selectedUrl}`;
         el.cliSnippet.textContent = cmd;
-        el.btnCopyApiQuick.title = cmd;
       });
 
       el.btnCopyCli.addEventListener("click", () => {
-        copyText(el.cliSnippet.textContent, el.btnCopyCli, "Copy CLI", "CLI command");
-      });
-
-      el.btnCopyApiQuick.addEventListener("click", () => {
-        copyText(el.cliSnippet.textContent, el.btnCopyApiQuick, "Copy api set", "CLI command");
+        copyText(el.cliSnippet.textContent, el.btnCopyCli, "Copy CLI");
       });
 
       el.btnCopyEpoch.addEventListener("click", () => {
-        copyText(String(state.currentEpochSec), el.btnCopyEpoch, "Copy Epoch", "Epoch");
+        copyText(String(state.currentEpochSec), el.btnCopyEpoch, "Copy Epoch");
       });
 
       el.deviceSelect.addEventListener("change", () => {
@@ -1543,8 +1472,6 @@ INDEX_HTML = r"""<!doctype html>
         el.btnAutoRefresh.textContent = state.autoRefresh ? "Auto-Refresh: On" : "Auto-Refresh: Off";
         el.btnAutoRefresh.className = state.autoRefresh ? "btn-primary" : "btn-secondary";
       });
-
-      el.btnRunScenario.addEventListener("click", () => triggerSimulation(el.simScenario.value));
 
       updateLiveClock();
       state.clockTimer = setInterval(updateLiveClock, 250);

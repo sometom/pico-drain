@@ -52,7 +52,7 @@ make PICO_BOARD=pico2_w
 ```
 <!-- ALPINE_CI_BUILD_END -->
 
-Output UF2 firmware: `build/drainage_logger.uf2`.
+Output UF2 firmware: `build/drainage_logger.uf2` and `build/rtc_pin_finder.uf2`.
 
 *(If `ninja` is unavailable on a custom Alpine mirror, install `samurai` or pass `-G "Unix Makefiles"` to CMake.)*
 

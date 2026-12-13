@@ -31,6 +31,8 @@ public:
     Ds3231Status ds3231_status() const;
     bool read_ds3231_raw(uint64_t& out_epoch, bool& out_osf) const;
     uint64_t read_aon_epoch() const;
+    void sample_i2c_pin_levels(bool& out_sda_high, bool& out_scl_high) const;
+    bool probe_ds3231_ack() const;
 
 private:
     void recover_i2c_bus() const;

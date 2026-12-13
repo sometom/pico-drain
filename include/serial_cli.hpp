@@ -57,6 +57,7 @@ private:
     void handle_line(char* line);
     void print_help(const char* topic = nullptr) const;
     void print_status() const;
+    void print_debug() const;
     void print_config() const;
     void print_wifi_state() const;
     void print_data(size_t limit) const;

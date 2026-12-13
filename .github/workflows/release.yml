@@ -31,7 +31,7 @@ jobs:
             -v "/tmp/alpine-ci-build.sh:/tmp/alpine-ci-build.sh:ro" \
             -w /workspace \
             alpine:3.21 \
-            sh -ex -c 'sh -ex /tmp/alpine-ci-build.sh && (cd build && sha256sum drainage_logger.uf2 > drainage_logger.uf2.sha256) && chown -R "${HOST_UID}:${HOST_GID}" build build-test'
+            sh -ex -c 'sh -ex /tmp/alpine-ci-build.sh && (cd build && sha256sum drainage_logger.uf2 > drainage_logger.uf2.sha256 && sha256sum rtc_pin_finder.uf2 > rtc_pin_finder.uf2.sha256) && chown -R "${HOST_UID}:${HOST_GID}" build build-test'
 
       - name: Generate release metadata
         id: release_meta
@@ -56,6 +56,8 @@ jobs:
           path: |
             build/drainage_logger.uf2
             build/drainage_logger.uf2.sha256
+            build/rtc_pin_finder.uf2
+            build/rtc_pin_finder.uf2.sha256
 
       - name: Create GitHub Release
         if: github.event_name != 'pull_request'
@@ -68,3 +70,6 @@ jobs:
           files: |
             build/drainage_logger.uf2
             build/drainage_logger.uf2.sha256
+            build/rtc_pin_finder.uf2
+            build/rtc_pin_finder.uf2.sha256
+            server/debug_server.py
