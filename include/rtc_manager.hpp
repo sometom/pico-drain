@@ -19,8 +19,8 @@ class RtcManager {
 public:
     void init() const;
 
-    // Updates AON / DS3231 only when OSF is set or drift exceeds RTC_SYNC_THRESHOLD_SEC.
-    void sync_from_network(uint64_t network_epoch) const;
+    // Updates AON / DS3231 when OSF is set, drift exceeds RTC_SYNC_THRESHOLD_SEC, or force=true.
+    void sync_from_network(uint64_t network_epoch, bool force = false) const;
 
     // Manually sets DS3231 and internal AON timer (used by USB console).
     bool set_manual_epoch(uint64_t epoch) const;

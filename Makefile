@@ -14,7 +14,7 @@ configure:
 
 build: configure
 	cmake --build $(BUILD_DIR) -j$(JOBS)
-	@echo "UF2s generated at $(BUILD_DIR)/drainage_logger.uf2 and $(BUILD_DIR)/rtc_pin_finder.uf2"
+	@echo "UF2s generated at $(BUILD_DIR)/drainage_logger.uf2, $(BUILD_DIR)/rtc_pin_finder.uf2, and $(BUILD_DIR)/lysimeter_signal_analyzer.uf2"
 
 flash: build
 	picotool load -f $(BUILD_DIR)/drainage_logger.uf2
@@ -24,6 +24,7 @@ test:
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -DHOST_TEST \
 		-Iinclude -Itests/pico_stubs \
 		src/pulse_counter.cpp \
+		src/signal_analyzer.cpp \
 		src/rtc_manager.cpp \
 		src/runtime_config.cpp \
 		src/serial_cli.cpp \

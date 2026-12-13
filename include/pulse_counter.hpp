@@ -15,6 +15,17 @@ struct IntervalSnapshot {
     uint64_t capture_uptime_us = 0;
 };
 
+struct PulseHealthInfo {
+    uint32_t total_glitch_rejects = 0;
+    uint32_t total_bounce_rejects = 0;
+    uint16_t max_pulse_ms         = 0;
+    uint16_t stuck_mask           = 0;
+    std::array<uint32_t, NUM_CHANNELS> glitch_rejects{};
+    std::array<uint32_t, NUM_CHANNELS> bounce_rejects{};
+    std::array<uint16_t, NUM_CHANNELS> ch_max_pulse_ms{};
+    std::array<uint16_t, NUM_CHANNELS> ch_stuck_sec{};
+};
+
 void pulse_counter_init();
 void pulse_counter_set_interval_seconds(uint32_t interval_sec);
 uint32_t pulse_counter_get_interval_seconds();
@@ -30,5 +41,6 @@ uint32_t pulse_counter_next_snapshot_in_seconds();
 size_t pulse_counter_queue_depth();
 uint16_t pulse_counter_stuck_low_mask();
 uint16_t pulse_counter_raw_low_mask();
+void pulse_counter_get_health(PulseHealthInfo& out);
 
 } // namespace logger

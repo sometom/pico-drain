@@ -54,10 +54,13 @@ void LoggerService::store_data(const std::array<uint16_t, NUM_CHANNELS>& arr, ui
 }
 
 bool LoggerService::seed_clock_from_wifi() {
+    log_line("TIME", "Seeding clock via SNTP (%s:%u; CLI paused until done)...",
+             API_NTP_SERVER_HOST, static_cast<unsigned>(API_NTP_SERVER_PORT));
     uint64_t wifi_epoch = 0;
     if (api_get_wifi_timestamp(wifi_epoch)) {
         diag_set_stage(BootStage::RtcI2c);
         rtc_.sync_from_network(wifi_epoch);
+        log_line("TIME", "Clock seed done; CLI ready");
         return true;
     }
     error_flags_set(ERR_SNTP_FAILED);
@@ -67,6 +70,7 @@ bool LoggerService::seed_clock_from_wifi() {
 }
 
 bool LoggerService::upload_data(const std::array<uint16_t, NUM_CHANNELS>& arr, uint64_t capture_uptime_us) {
+    log_line("UPLOAD", "Running SNTP + HTTP upload (CLI paused until done)...");
     // Latch DS3231 state before SNTP clears OSF so battery/I2C faults survive until HTTP 2xx.
     const uint32_t pre_ds_flag = ds3231_to_error_flag(rtc_.ds3231_status());
     if (pre_ds_flag != ERR_NONE) {
@@ -132,6 +136,7 @@ size_t LoggerService::flush_pending_storage() {
         return 0;
     }
 
+    log_line("BATCH", "Uploading %zu queued backlog record(s) (CLI paused until done)...", count);
     watchdog_update();
     for (size_t i = 0; i < count; ++i) {
         records_[i] = {batch_recs_[i].timestamp, batch_recs_[i].counters};

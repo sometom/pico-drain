@@ -22,10 +22,13 @@ spin_lock_t* g_counter_lock = nullptr;
 spin_lock_t* g_queue_lock   = nullptr;
 
 uint16_t g_counters[NUM_CHANNELS]             = {0};
-uint8_t  g_low_streak[NUM_CHANNELS]           = {0};
-uint8_t  g_high_streak[NUM_CHANNELS]          = {0};
-uint16_t g_continuous_low_ms[NUM_CHANNELS]    = {0};
-bool     g_armed[NUM_CHANNELS]                = {false};
+uint8_t  g_integrator[NUM_CHANNELS]           = {0};
+bool     g_active_low[NUM_CHANNELS]           = {false};
+bool     g_saw_noise[NUM_CHANNELS]            = {false};
+uint32_t g_active_low_ms[NUM_CHANNELS]        = {0};
+uint32_t g_glitch_rejects[NUM_CHANNELS]       = {0};
+uint32_t g_bounce_rejects[NUM_CHANNELS]       = {0};
+uint16_t g_max_pulse_ms[NUM_CHANNELS]         = {0};
 uint64_t g_last_accepted_tick[NUM_CHANNELS]   = {0};
 uint64_t g_sample_tick_ms                     = 0;
 
@@ -113,10 +116,13 @@ void pulse_counter_init() {
     for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
         const uint8_t pin = CHANNEL_GPIOS[ch];
         g_counters[ch]           = 0;
-        g_low_streak[ch]         = 0;
-        g_high_streak[ch]        = GLITCH_FILTER_MS;
-        g_continuous_low_ms[ch]  = 0;
-        g_armed[ch]              = true;
+        g_integrator[ch]         = 0;
+        g_active_low[ch]         = false;
+        g_saw_noise[ch]          = false;
+        g_active_low_ms[ch]      = 0;
+        g_glitch_rejects[ch]     = 0;
+        g_bounce_rejects[ch]     = 0;
+        g_max_pulse_ms[ch]       = 0;
         g_last_accepted_tick[ch] = 0;
 
         gpio_init(pin);
@@ -137,39 +143,67 @@ void __not_in_flash_func(pulse_counter_process_samples)(const uint32_t* samples,
         for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
             const bool is_low = ((pins & (1u << CHANNEL_GPIOS[ch])) == 0);
             if (is_low) {
-                g_high_streak[ch] = 0;
-                if (g_low_streak[ch] < GLITCH_FILTER_MS) {
-                    ++g_low_streak[ch];
+                if (g_integrator[ch] < GLITCH_FILTER_MS) {
+                    ++g_integrator[ch];
                 }
-                if (g_continuous_low_ms[ch] < SWITCH_STUCK_LOW_MS) {
-                    ++g_continuous_low_ms[ch];
-                    if (g_continuous_low_ms[ch] >= SWITCH_STUCK_LOW_MS) {
+                if (!g_active_low[ch]) {
+                    g_saw_noise[ch] = true;
+                    if (g_integrator[ch] >= GLITCH_FILTER_MS) {
+                        g_active_low[ch]    = true;
+                        g_saw_noise[ch]     = false;
+                        g_active_low_ms[ch] = GLITCH_FILTER_MS;
+                        if (g_max_pulse_ms[ch] < GLITCH_FILTER_MS) {
+                            g_max_pulse_ms[ch] = GLITCH_FILTER_MS;
+                        }
+                        if (g_last_accepted_tick[ch] == 0 ||
+                            (g_sample_tick_ms - g_last_accepted_tick[ch]) >= DEBOUNCE_MS) {
+                            if (g_counters[ch] < UINT16_MAX) {
+                                ++g_counters[ch];
+                                if (g_counters[ch] == UINT16_MAX) {
+                                    error_flags_set(ERR_CHANNEL_SATURATED);
+                                }
+                            } else {
+                                error_flags_set(ERR_CHANNEL_SATURATED);
+                            }
+                            g_last_accepted_tick[ch] = g_sample_tick_ms;
+                        } else {
+                            ++g_bounce_rejects[ch];
+                        }
+                    }
+                } else {
+                    if (g_active_low_ms[ch] < UINT32_MAX) {
+                        ++g_active_low_ms[ch];
+                    }
+                    const uint16_t clamped_ms = (g_active_low_ms[ch] > UINT16_MAX)
+                                                  ? UINT16_MAX
+                                                  : static_cast<uint16_t>(g_active_low_ms[ch]);
+                    if (clamped_ms > g_max_pulse_ms[ch]) {
+                        g_max_pulse_ms[ch] = clamped_ms;
+                    }
+                    if (g_active_low_ms[ch] >= SWITCH_STUCK_LOW_MS) {
                         error_flags_set(ERR_SWITCH_STUCK_LOW);
                     }
                 }
-                if (g_armed[ch] && g_low_streak[ch] >= GLITCH_FILTER_MS) {
-                    if (g_last_accepted_tick[ch] == 0 ||
-                        (g_sample_tick_ms - g_last_accepted_tick[ch]) >= DEBOUNCE_MS) {
-                        if (g_counters[ch] < UINT16_MAX) {
-                            ++g_counters[ch];
-                            if (g_counters[ch] == UINT16_MAX) {
-                                error_flags_set(ERR_CHANNEL_SATURATED);
-                            }
-                        } else {
-                            error_flags_set(ERR_CHANNEL_SATURATED);
-                        }
-                        g_last_accepted_tick[ch] = g_sample_tick_ms;
-                        g_armed[ch] = false;
-                    }
-                }
             } else {
-                g_low_streak[ch] = 0;
-                if (g_high_streak[ch] < GLITCH_FILTER_MS) {
-                    ++g_high_streak[ch];
+                if (g_integrator[ch] > 0) {
+                    --g_integrator[ch];
                 }
-                if (g_high_streak[ch] >= GLITCH_FILTER_MS) {
-                    g_armed[ch] = true;
-                    g_continuous_low_ms[ch] = 0;
+                if (g_integrator[ch] == 0) {
+                    if (g_active_low[ch]) {
+                        g_active_low[ch]    = false;
+                        g_active_low_ms[ch] = 0;
+                        g_saw_noise[ch]     = false;
+                    } else if (g_saw_noise[ch]) {
+                        ++g_glitch_rejects[ch];
+                        g_saw_noise[ch] = false;
+                    }
+                } else if (g_active_low[ch]) {
+                    if (g_active_low_ms[ch] < UINT32_MAX) {
+                        ++g_active_low_ms[ch];
+                    }
+                    if (g_active_low_ms[ch] >= SWITCH_STUCK_LOW_MS) {
+                        error_flags_set(ERR_SWITCH_STUCK_LOW);
+                    }
                 }
             }
         }
@@ -243,12 +277,34 @@ uint16_t pulse_counter_stuck_low_mask() {
     const uint32_t saved_irq = spin_lock_blocking(g_counter_lock);
     uint16_t mask = 0;
     for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
-        if (g_continuous_low_ms[ch] >= SWITCH_STUCK_LOW_MS) {
+        if (g_active_low[ch] && g_active_low_ms[ch] >= SWITCH_STUCK_LOW_MS) {
             mask |= static_cast<uint16_t>(1u << ch);
         }
     }
     spin_unlock(g_counter_lock, saved_irq);
     return mask;
+}
+
+void pulse_counter_get_health(PulseHealthInfo& out) {
+    out = PulseHealthInfo{};
+    if (!g_counter_lock) return;
+    const uint32_t saved_irq = spin_lock_blocking(g_counter_lock);
+    for (size_t ch = 0; ch < NUM_CHANNELS; ++ch) {
+        out.glitch_rejects[ch] = g_glitch_rejects[ch];
+        out.bounce_rejects[ch] = g_bounce_rejects[ch];
+        out.ch_max_pulse_ms[ch] = g_max_pulse_ms[ch];
+        out.total_glitch_rejects += g_glitch_rejects[ch];
+        out.total_bounce_rejects += g_bounce_rejects[ch];
+        if (g_max_pulse_ms[ch] > out.max_pulse_ms) {
+            out.max_pulse_ms = g_max_pulse_ms[ch];
+        }
+        if (g_active_low[ch] && g_active_low_ms[ch] >= SWITCH_STUCK_LOW_MS) {
+            out.stuck_mask |= static_cast<uint16_t>(1u << ch);
+            const uint32_t sec = g_active_low_ms[ch] / 1000u;
+            out.ch_stuck_sec[ch] = (sec > UINT16_MAX) ? UINT16_MAX : static_cast<uint16_t>(sec);
+        }
+    }
+    spin_unlock(g_counter_lock, saved_irq);
 }
 
 uint16_t pulse_counter_raw_low_mask() {

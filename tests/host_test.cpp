@@ -8,6 +8,7 @@
 #include "rtc_manager.hpp"
 #include "runtime_config.hpp"
 #include "serial_cli.hpp"
+#include "signal_analyzer.hpp"
 #include "storage.hpp"
 #include "wifi_manager.hpp"
 #include "log.hpp"
@@ -218,6 +219,10 @@ bool api_probe_tcp(const char* /*push_url*/,
 // Unit & Integration Tests
 // ----------------------------------------------------------------------------
 static void test_pio_dma_debounce_16ch() {
+    assert(logger::DMA_BUF_SAMPLES == 32);
+    assert(logger::GLITCH_FILTER_MS == 5);
+    assert(logger::DEBOUNCE_MS == 80);
+
     logger::pulse_counter_init();
 
     uint32_t all_high = 0xFFFFFFFFu;
@@ -225,23 +230,25 @@ static void test_pio_dma_debounce_16ch() {
     for (uint8_t pin : logger::CHANNEL_GPIOS) {
         all_high |= (1u << pin);
     }
+    uint32_t ch0_low = all_high & ~(1u << logger::CHANNEL_GPIOS[0]);
 
     std::vector<uint32_t> samples;
-    // 1) 2ms EMI glitch across all 16 channels -> must be rejected (< 3ms)
-    samples.insert(samples.end(), 2, all_low);
+    // 1) 4 ms EMI glitch across all 16 channels -> must be rejected (< 5 integrator) & counted in glitch_rejects
+    samples.insert(samples.end(), 4, all_low);
     samples.insert(samples.end(), 10, all_high);
 
-    // 2) Valid simultaneous pulse on all 16 channels (5ms low, then 15ms high)
-    samples.insert(samples.end(), 5, all_low);
-    samples.insert(samples.end(), 15, all_high);
+    // 2) Valid 20 ms tipping-bucket pulse with a 1 ms contact bounce inside (3L + 1H + 16L, then 10H release)
+    samples.insert(samples.end(), 3, all_low);
+    samples.insert(samples.end(), 1, all_high);
+    samples.insert(samples.end(), 16, all_low);
+    samples.insert(samples.end(), 10, all_high);
 
-    // 3) Bounce within 50ms window (at t+20ms) -> must be rejected
-    samples.insert(samples.end(), 5, all_low);
-    samples.insert(samples.end(), 35, all_high);
+    // 3) Rock-back bounce inside 80 ms dead-time (6L, then 70H) -> must be rejected as bounce
+    samples.insert(samples.end(), 6, all_low);
+    samples.insert(samples.end(), 70, all_high);
 
-    // 4) Second valid pulse after >50ms -> must increment ch 0 only
-    uint32_t ch0_low = all_high & ~(1u << logger::CHANNEL_GPIOS[0]);
-    samples.insert(samples.end(), 5, ch0_low);
+    // 4) Second valid pulse on Ch0 after >= 80 ms dead-time (25 ms low, 10 ms high) -> increments ch 0 only
+    samples.insert(samples.end(), 25, ch0_low);
     samples.insert(samples.end(), 10, all_high);
 
     logger::pulse_counter_process_samples(samples.data(), samples.size());
@@ -251,6 +258,13 @@ static void test_pio_dma_debounce_16ch() {
     logger::pulse_counter_peek(peeked);
     assert(peeked[0] == 2);
     assert(peeked[1] == 1);
+
+    logger::PulseHealthInfo health{};
+    logger::pulse_counter_get_health(health);
+    assert(health.total_glitch_rejects == logger::NUM_CHANNELS);
+    assert(health.total_bounce_rejects == logger::NUM_CHANNELS);
+    assert(health.max_pulse_ms >= 24);
+    assert(health.stuck_mask == 0);
 
     std::array<uint16_t, logger::NUM_CHANNELS> counts{};
     logger::pulse_counter_snapshot_and_reset(counts);
@@ -265,19 +279,34 @@ static void test_pio_dma_debounce_16ch() {
         assert(counts[ch] == 0);
     }
 
-    // 5) Reed switch held continuously LOW >= 10 s sets ERR_SWITCH_STUCK_LOW (bit 8)
+    // 5) 5 tips/s (200 ms period, 40 ms LOW + 160 ms HIGH) x 5 tips on Ch0 -> all 5 counted cleanly
+    std::vector<uint32_t> rate_samples(80, all_high);
+    for (int i = 0; i < 5; ++i) {
+        rate_samples.insert(rate_samples.end(), 40, ch0_low);
+        rate_samples.insert(rate_samples.end(), 160, all_high);
+    }
+    logger::pulse_counter_process_samples(rate_samples.data(), rate_samples.size());
+    logger::pulse_counter_snapshot_and_reset(counts);
+    assert(counts[0] == 5);
+
+    // 6) Reed switch held continuously LOW >= 10 s sets ERR_SWITCH_STUCK_LOW (bit 8) and identifies Ch0
     logger::error_flags_clear_all();
     std::vector<uint32_t> stuck_samples(logger::SWITCH_STUCK_LOW_MS, ch0_low);
     logger::pulse_counter_process_samples(stuck_samples.data(), stuck_samples.size());
     assert((logger::error_flags_get() & logger::ERR_SWITCH_STUCK_LOW) != 0);
     assert(logger::pulse_counter_any_stuck_low());
+    logger::pulse_counter_get_health(health);
+    assert(health.stuck_mask == 0x0001u);
+    assert(health.ch_stuck_sec[0] >= 10);
 
-    // Releasing pin back to HIGH clears live stuck-LOW condition
+    // Releasing pin back to HIGH for GLITCH_FILTER_MS (5 ms) clears live stuck-LOW condition
     std::vector<uint32_t> release_samples(logger::GLITCH_FILTER_MS, all_high);
     logger::pulse_counter_process_samples(release_samples.data(), release_samples.size());
     assert(!logger::pulse_counter_any_stuck_low());
+    logger::pulse_counter_get_health(health);
+    assert(health.stuck_mask == 0);
 
-    // 6) Queue overflow (> 16 snapshots) sets ERR_QUEUE_OVERFLOW and ERR_CHANNEL_SATURATED when clamped
+    // 7) Queue overflow (> 16 snapshots) sets ERR_QUEUE_OVERFLOW and ERR_CHANNEL_SATURATED when clamped
     logger::error_flags_clear_all();
     logger::pulse_counter_init();
     for (size_t i = 0; i < logger::SNAPSHOT_QUEUE_CAPACITY; ++i) {
@@ -623,23 +652,28 @@ static void test_serial_cli() {
     feed_cli(cli, "rtc   set   1733600000\n");
     assert(host_sim::g_ds3231_epoch == 1733600000ULL);
 
-    // Test rtc sync success, SNTP fail, and Wi-Fi disconnected fail
+    // Test general sync command: forces all clocks (DS3231 + AON) to SNTP even within <30s, plus failure cases
     g_wifi_connected = true;
     g_sntp_online    = true;
     g_network_epoch  = 1733600500ULL;
-    feed_cli(cli, "rtc   sync\n");
+    feed_cli(cli, "sync\n");
     assert(host_sim::g_ds3231_epoch == 1733600500ULL);
     assert(host_sim::g_aon_epoch == 1733600500ULL);
 
+    g_network_epoch  = 1733600505ULL; // Only 5s drift (< 30s threshold): 'sync' must still update both clocks
+    feed_cli(cli, "sync\n");
+    assert(host_sim::g_ds3231_epoch == 1733600505ULL);
+    assert(host_sim::g_aon_epoch == 1733600505ULL);
+
     g_sntp_online   = false;
     g_network_epoch = 1733600999ULL;
-    feed_cli(cli, "rtc sync\n");
-    assert(host_sim::g_ds3231_epoch == 1733600500ULL);
+    feed_cli(cli, "sync\n");
+    assert(host_sim::g_ds3231_epoch == 1733600505ULL);
 
     g_wifi_connected = false;
     g_sntp_online    = true;
-    feed_cli(cli, "rtc sync\n");
-    assert(host_sim::g_ds3231_epoch == 1733600500ULL);
+    feed_cli(cli, "sync\n? sync\n");
+    assert(host_sim::g_ds3231_epoch == 1733600505ULL);
     g_wifi_connected = true;
 
     // Verify Israel local time (IST/IDT) across winter and 2026 DST boundaries
@@ -657,8 +691,8 @@ static void test_serial_cli() {
     assert(std::strcmp(logger::format_israel_time(1792882800ULL, il_buf, sizeof(il_buf)),
                        "2026-10-25 01:00:00 IST") == 0);
 
-    // Exercise rtc, status, and debug CLI output with Israel time & diagnostics
-    feed_cli(cli, "rtc\nstatus\ndebug\n? debug\n");
+    // Exercise rtc and unified status/config/debug CLI aliases with Israel time & diagnostics
+    feed_cli(cli, "rtc\nstatus\nconfig\ndebug\n? config\n");
 
     // 5) ? <topic>, logs on/off, data clear CONFIRM, config clear
     feed_cli(cli, "? wifi\n?  api\nhelp   rtc\n");
@@ -818,6 +852,127 @@ static void test_wifi_clock_seed_breadcrumbs_and_pin_finder() {
     assert(logger::i2c_pair_lysimeter_conflict_mask(2, 3) == 0x0003u);
 }
 
+static void feed_analyzer_and_main(logger::SignalAnalyzer& analyzer,
+                                   uint32_t sample_word,
+                                   size_t ticks,
+                                   std::vector<logger::AnalyzerClickEvent>& events) {
+    for (size_t t = 0; t < ticks; ++t) {
+        std::array<uint16_t, logger::NUM_CHANNELS> counts{};
+        logger::pulse_counter_peek(counts);
+        if (analyzer.process_sample_word(sample_word, counts[analyzer.channel()])) {
+            logger::pulse_counter_process_samples(&sample_word, 1);
+            logger::pulse_counter_peek(counts);
+        }
+        logger::AnalyzerClickEvent ev{};
+        while (analyzer.pop_click_event(ev)) {
+            ev.main_count = counts[analyzer.channel()];
+            events.push_back(ev);
+        }
+    }
+}
+
+static void test_signal_analyzer() {
+    const uint32_t all_high = 0xFFFFFFFFu;
+    const uint32_t ch0_low  = all_high & ~(1u << logger::CHANNEL_GPIOS[0]);
+
+    // 1) Pour test on Lysimeter 1 (Ch 0, GP2) @ 10 kHz (1 tick = 0.1 ms = 100 us)
+    logger::error_flags_clear_all();
+    logger::pulse_counter_init();
+    logger::SignalAnalyzer analyzer;
+    analyzer.reset(0, logger::PIO_SAMPLE_HZ, logger::SIGNAL_ANALYZER_OVERSAMPLE);
+    std::vector<logger::AnalyzerClickEvent> events;
+
+    // Initial idle HIGH (50 ms)
+    feed_analyzer_and_main(analyzer, all_high, 500, events);
+    // Isolated 0.8 ms EMI spike -> rejected as noise, main counter also rejects
+    feed_analyzer_and_main(analyzer, ch0_low, 8, events);
+    feed_analyzer_and_main(analyzer, all_high, 600, events);
+
+    // Click #1: noisy closure (2.0ms L + 1.0ms H + 1.0ms L + 1.0ms H + 35.0ms L = 40.0ms span, 6 edges)
+    feed_analyzer_and_main(analyzer, ch0_low, 20, events);
+    feed_analyzer_and_main(analyzer, all_high, 10, events);
+    feed_analyzer_and_main(analyzer, ch0_low, 10, events);
+    feed_analyzer_and_main(analyzer, all_high, 10, events);
+    feed_analyzer_and_main(analyzer, ch0_low, 350, events);
+    // 25 ms HIGH then 3.0 ms rock-back rebound (ends at 40 + 25 + 3 = 68 ms < 80 ms debounce), then 132 ms HIGH
+    feed_analyzer_and_main(analyzer, all_high, 250, events);
+    feed_analyzer_and_main(analyzer, ch0_low, 30, events);
+    feed_analyzer_and_main(analyzer, all_high, 1320, events);
+
+    // Clicks #2..#5: 4 clean 40.0 ms pulses at 200 ms period (5.0 tips/s)
+    for (int k = 0; k < 4; ++k) {
+        feed_analyzer_and_main(analyzer, ch0_low, 400, events);
+        feed_analyzer_and_main(analyzer, all_high, 1600, events);
+    }
+
+    analyzer.finish();
+    std::array<uint16_t, logger::NUM_CHANNELS> final_counts{};
+    logger::pulse_counter_snapshot_and_reset(final_counts);
+    logger::PulseHealthInfo health{};
+    logger::pulse_counter_get_health(health);
+    {
+        logger::AnalyzerClickEvent ev{};
+        while (analyzer.pop_click_event(ev)) {
+            ev.main_count = final_counts[0];
+            events.push_back(ev);
+        }
+    }
+
+    const auto r = analyzer.build_report(final_counts[0], health);
+    assert(r.channel == 0);
+    assert(r.gpio == logger::CHANNEL_GPIOS[0]);
+    assert(r.physical_clicks == 5);
+    assert(events.size() == 5);
+    assert(events[0].edge_count == 6);
+    assert(events[0].bounce_ms_x10 == 50); // 40.0 ms span - 35.0 ms contiguous LOW = 5.0 ms
+    assert(r.noise_glitch_events == 1);
+    assert(r.max_noise_spike_ms_x10 == 8);
+    assert(r.rebound_events == 1);
+    assert(r.main_fw_clicks == 5);
+    assert(r.rec_simulated_clicks == 5);
+    assert(r.max_tip_rate_hz_x10 == 50); // 5.0 tips/s
+    assert(!r.warn_no_clicks);
+    assert(!r.warn_main_mismatch);
+    assert(r.rec_glitch_filter_ms >= 3 && r.rec_glitch_filter_ms <= 15);
+    assert(r.rec_debounce_ms >= 80 && r.rec_debounce_ms <= 150);
+
+    // 2) Late rock-back rebound @ 95 ms (40ms tip + 50ms HIGH + 8ms LOW = 98 ms > current 80 ms DEBOUNCE_MS)
+    //    Main firmware (DEBOUNCE_MS=80) double-counts it, while analyzer recommends DEBOUNCE_MS >= 120 ms and fixes it!
+    logger::error_flags_clear_all();
+    logger::pulse_counter_init();
+    analyzer.reset(0, logger::PIO_SAMPLE_HZ, logger::SIGNAL_ANALYZER_OVERSAMPLE);
+    events.clear();
+    feed_analyzer_and_main(analyzer, all_high, 500, events);
+    for (int k = 0; k < 3; ++k) {
+        feed_analyzer_and_main(analyzer, ch0_low, 400, events);  // 40 ms tip
+        feed_analyzer_and_main(analyzer, all_high, 500, events); // 50 ms gap
+        feed_analyzer_and_main(analyzer, ch0_low, 80, events);   // 8 ms rock-back @ 90..98 ms
+        feed_analyzer_and_main(analyzer, all_high, 2020, events); // total period = 300 ms
+    }
+    analyzer.finish();
+    logger::pulse_counter_snapshot_and_reset(final_counts);
+    logger::pulse_counter_get_health(health);
+    const auto r2 = analyzer.build_report(final_counts[0], health);
+    assert(r2.physical_clicks == 3);
+    assert(r2.rebound_events == 3);
+    assert(r2.main_fw_clicks == 6); // Current 80 ms dead-time double-counted all 3 late rebounds
+    assert(r2.warn_main_mismatch);
+    assert(r2.rec_debounce_ms >= 115 && r2.rec_debounce_ms <= 225);
+    assert(r2.rec_simulated_clicks == 3); // Recommended DEBOUNCE_MS eliminates all 3 double-counts
+
+    // 3) Empty run with zero clicks -> warns cleanly
+    logger::pulse_counter_init();
+    analyzer.reset(0, logger::PIO_SAMPLE_HZ, logger::SIGNAL_ANALYZER_OVERSAMPLE);
+    events.clear();
+    feed_analyzer_and_main(analyzer, all_high, 1000, events);
+    analyzer.finish();
+    logger::pulse_counter_snapshot_and_reset(final_counts);
+    logger::pulse_counter_get_health(health);
+    const auto r3 = analyzer.build_report(final_counts[0], health);
+    assert(r3.physical_clicks == 0);
+    assert(r3.warn_no_clicks);
+}
+
 int main() {
     test_pio_dma_debounce_16ch();
     test_runtime_config_and_url_parser();
@@ -826,6 +981,7 @@ int main() {
     test_serial_cli();
     test_upload_retry_and_batching();
     test_wifi_clock_seed_breadcrumbs_and_pin_finder();
-    std::printf("ALL HOST TESTS PASSED (16ch PIO+DMA filter, error_flags bitmap, runtime Flash config, Flash SoA, conditional RTC sync, HTTPS upload, Serial CLI, Debug/PinFinder)\n");
+    test_signal_analyzer();
+    std::printf("ALL HOST TESTS PASSED (16ch PIO+DMA filter, error_flags bitmap, runtime Flash config, Flash SoA, conditional RTC sync, HTTPS upload, Serial CLI, Debug/PinFinder, SignalAnalyzer)\n");
     return 0;
 }

@@ -84,3 +84,41 @@ target_link_libraries(rtc_pin_finder
 pico_enable_stdio_usb(rtc_pin_finder 1)
 pico_enable_stdio_uart(rtc_pin_finder 0)
 pico_add_extra_outputs(rtc_pin_finder)
+
+add_executable(lysimeter_signal_analyzer
+    src/lysimeter_signal_analyzer_main.cpp
+    src/signal_analyzer.cpp
+    src/pulse_counter.cpp
+)
+
+pico_generate_pio_header(lysimeter_signal_analyzer
+    ${CMAKE_CURRENT_LIST_DIR}/src/pulse_sampler.pio
+)
+
+target_include_directories(lysimeter_signal_analyzer PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/include
+)
+
+target_compile_options(lysimeter_signal_analyzer PRIVATE
+    -Wall -Wextra -Werror=return-type
+)
+
+target_compile_definitions(lysimeter_signal_analyzer PRIVATE
+    PICO_STACK_SIZE=0x1000
+    PICO_CORE1_STACK_SIZE=0x1000
+)
+
+target_link_libraries(lysimeter_signal_analyzer
+    pico_stdlib
+    pico_multicore
+    pico_sync
+    pico_flash
+    hardware_pio
+    hardware_dma
+    hardware_gpio
+    hardware_timer
+)
+
+pico_enable_stdio_usb(lysimeter_signal_analyzer 1)
+pico_enable_stdio_uart(lysimeter_signal_analyzer 0)
+pico_add_extra_outputs(lysimeter_signal_analyzer)

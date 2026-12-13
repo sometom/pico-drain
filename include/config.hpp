@@ -13,11 +13,11 @@ namespace logger {
 // 16-Channel Measurement & Timing
 inline constexpr size_t   NUM_CHANNELS        = 16;
 inline constexpr uint32_t DIFF_SECONDS        = 360; // 6-minute reporting interval
-inline constexpr uint32_t DEBOUNCE_MS         = 50;  // 50 ms per-channel debounce window
+inline constexpr uint32_t DEBOUNCE_MS         = 80;  // 80 ms post-tip dead-time (supports <=12.5 tips/s, rejects rock-back)
 inline constexpr uint32_t PIO_SAMPLE_HZ       = 1000; // 1 kHz hardware pin sampling (1 ms/sample)
-inline constexpr uint8_t  GLITCH_FILTER_MS    = 3;    // Require 3 consecutive ms LOW to reject EMI spikes
+inline constexpr uint8_t  GLITCH_FILTER_MS    = 5;    // 0..5 leaky-integrator Schmitt threshold (rejects 1..4 ms EMI)
 inline constexpr uint16_t SWITCH_STUCK_LOW_MS = 10000; // Flag reed switch held continuously LOW >= 10 s
-inline constexpr size_t   DMA_BUF_SAMPLES     = 256;  // 256 ms per ping-pong SRAM buffer
+inline constexpr size_t   DMA_BUF_SAMPLES     = 32;   // 32 ms per ping-pong SRAM buffer (8x lower latency)
 
 // Leaves GP0/GP1 (UART0), GP4/GP5, GP20/GP21 (I2C0 DS3231), GP23/24/25/29 (CYW43) free
 inline constexpr std::array<uint8_t, NUM_CHANNELS> CHANNEL_GPIOS = {

@@ -242,17 +242,19 @@ bool RtcManager::set_manual_epoch(uint64_t epoch) const {
     return true;
 }
 
-void RtcManager::sync_from_network(uint64_t network_epoch) const {
+void RtcManager::sync_from_network(uint64_t network_epoch, bool force) const {
     if (network_epoch == 0) return;
 
     bool updated = false;
     bool large_drift = false;
     const uint64_t aon_epoch = read_aon_epoch();
     if (abs_diff_u64(aon_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
+        large_drift = true;
+    }
+    if (force || abs_diff_u64(aon_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
         struct timespec ts{static_cast<time_t>(network_epoch), 0};
         aon_timer_set_time(&ts);
         updated = true;
-        large_drift = true;
     }
 
 #if USE_EXTERNAL_DS3231_RTC
@@ -262,7 +264,7 @@ void RtcManager::sync_from_network(uint64_t network_epoch) const {
     if (ds_ok && !osf && abs_diff_u64(ds_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
         large_drift = true;
     }
-    if (!ds_ok || osf || abs_diff_u64(ds_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
+    if (force || !ds_ok || osf || abs_diff_u64(ds_epoch, network_epoch) > RTC_SYNC_THRESHOLD_SEC) {
         bool ds_written = ds3231_write_epoch(network_epoch);
         if (!ds_written) {
             recover_i2c_bus();
